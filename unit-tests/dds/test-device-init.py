@@ -1,11 +1,11 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2022 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2022 RealSense, Inc. All Rights Reserved.
 
 #test:donotrun:!dds
-#test:retries:gha 2
+#test:retries 2
 
 import pyrealdds as dds
-from rspy import log, test
+from rspy import log, test, config_file
 import d435i
 from time import sleep
 
@@ -15,7 +15,7 @@ log.nested = 'C  '
 
 
 participant = dds.participant()
-participant.init( 123, "test-device-init" )
+participant.init( config_file.get_domain_from_config_file_or_default(), "test-device-init" )
 
 info = dds.message.device_info()
 info.name = "Test Device"

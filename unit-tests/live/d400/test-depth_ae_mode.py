@@ -1,6 +1,7 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 
+# AE mode is supported on D455 with FW version 5.15.0.0 and above https://github.com/realsenseai/librealsense/blob/development/src/ds/d400/d400-device.cpp#L835
 #test:device D455
 
 import pyrealsense2 as rs
@@ -8,8 +9,7 @@ import pyrsutils as rsutils
 from rspy import test, log
 from rspy import tests_wrapper as tw
 
-ctx = rs.context()
-device = test.find_first_device_or_exit();
+device, _ = test.find_first_device_or_exit();
 depth_sensor = device.first_depth_sensor()
 fw_version = rsutils.version( device.get_info( rs.camera_info.firmware_version ))
 tw.start_wrapper( device )

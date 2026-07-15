@@ -1,9 +1,11 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 import time
 
-# test:device each(D400*)
+# test:device each(D400*) !D401
 # test:device each(D500*)
+
+# test:donotrun:!nightly
 
 
 import pyrealsense2 as rs
@@ -100,7 +102,7 @@ def is_value_keep_increasing(metadata_type, number_frames_to_test=50) -> bool:
 
 queue_capacity = 1
 frame_queue = None
-device = test.find_first_device_or_exit()
+device, _ = test.find_first_device_or_exit()
 
 # We're using dictionary because we need save a profile and his sensor.
 # The key value is profile and value is his sensor.

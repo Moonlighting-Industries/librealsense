@@ -1,11 +1,12 @@
 // License: Apache 2.0. See LICENSE file in root directory.
-// Copyright(c) 2024 Intel Corporation. All Rights Reserved.
+// Copyright(c) 2024 RealSense, Inc. All Rights Reserved.
 
 #include <realdds/dds-device.h>
 #include <realdds/dds-participant.h>
 #include <realdds/dds-topic-reader.h>
 #include <realdds/dds-topic-writer.h>
 #include <realdds/topics/dds-topic-names.h>
+#include <realdds/dds-embedded-filter.h>
 #include "dds-device-impl.h"
 
 #include <rsutils/time/timer.h>
@@ -36,10 +37,10 @@ bool dds_device::is_online() const
 }
 
 
-void dds_device::wait_until_ready( size_t timeout_ms )
+bool dds_device::wait_until_ready( size_t timeout_ms, bool allow_partial_capabilities ) const
 {
     if( is_ready() )
-        return;
+        return true;
 
     if( ! timeout_ms )
         DDS_THROW( runtime_error, "device is " << ( is_online() ? "not ready" : "offline" ) );
@@ -50,7 +51,15 @@ void dds_device::wait_until_ready( size_t timeout_ms )
     do
     {
         if( timer.has_expired() )
+        {
+            if( allow_partial_capabilities && _impl->is_initializing() )
+            {
+                _impl->set_state( impl::state_t::READY );
+                return false;
+            }
+            _impl->set_state( impl::state_t::OFFLINE ); // Avoid "zombie" devices that are not fully initialized, but still show up as online
             DDS_THROW( runtime_error, "[" << debug_name() << "] timeout waiting to get ready" );
+        }
         std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
         if( was_online )
         {
@@ -61,6 +70,8 @@ void dds_device::wait_until_ready( size_t timeout_ms )
             was_online = is_online();
     }
     while( ! is_ready() );
+
+    return true;
 }
 
 
@@ -125,7 +136,7 @@ void dds_device::on_discovery_restored( topics::device_info const & new_info )
         DDS_THROW( runtime_error, "device serial number cannot change" );
 
     _impl->_info = new_info;
-    _impl->set_state( impl::state_t::ONLINE );
+    _impl->set_state( impl::state_t::INITIALIZING );
     // NOTE: still not ready - pending handshake/reinitialization
 }
 
@@ -191,6 +202,12 @@ void dds_device::open( const dds_stream_profiles & profiles )
     _impl->open( profiles );
 }
 
+void dds_device::close( const dds_stream_profiles & profiles )
+{
+    wait_until_ready( 0 );  // throw if not
+    _impl->close( profiles );
+}
+
 void dds_device::set_option_value( const std::shared_ptr< dds_option > & option, json new_value )
 {
     wait_until_ready( 0 );  // throw if not
@@ -203,10 +220,22 @@ json dds_device::query_option_value( const std::shared_ptr< dds_option > & optio
     return _impl->query_option_value( option );
 }
 
-void dds_device::send_control( topics::flexible_msg && msg, json * reply )
+void dds_device::set_embedded_filter(const std::shared_ptr< dds_embedded_filter >& filter, const json& options_value)
 {
     wait_until_ready( 0 );  // throw if not
-    _impl->write_control_message( std::move( msg ), reply );
+    _impl->set_embedded_filter(filter, options_value);
+}
+
+json dds_device::query_embedded_filter(const std::shared_ptr< dds_embedded_filter >& filter)
+{
+    wait_until_ready( 0 );  // throw if not
+    return _impl->query_embedded_filter(filter);
+}
+
+void dds_device::send_control( json const & control, json * reply ) const
+{
+    wait_until_ready( 0 );  // throw if not
+    _impl->write_control_message( control, reply );
 }
 
 bool dds_device::has_extrinsics() const
@@ -244,6 +273,11 @@ rsutils::subscription dds_device::on_notification( on_notification_callback && c
     return _impl->on_notification( std::move( cb ) );
 }
 
+rsutils::subscription dds_device::on_calibration_changed( on_calibration_changed_callback && cb )
+{
+    return _impl->on_calibration_changed( std::move( cb ) );
+}
+
 
 bool dds_device::check_reply( json const & reply, std::string * p_explanation )
 {
@@ -257,16 +291,24 @@ bool dds_device::check_reply( json const & reply, std::string * p_explanation )
         return true;
     else
     {
-        os << "[";
         // An 'id' is mandatory, but if it's a response to a control it's contained there
         auto const control = reply.nested( topics::reply::key::control );
         auto const control_sample = control ? reply.nested( topics::reply::key::sample ) : rsutils::json_ref( rsutils::missing_json );
-        if( auto id = ( control_sample ? control.get_json() : reply ).nested( topics::reply::key::id ) )
+        auto & id = ( control_sample ? control.get_json() : reply )
+                        .nested( topics::reply::key::id, &json::is_string )
+                        .string_ref_or_empty();
+        auto & status = status_j.string_ref();
+        if( ! id.empty() || status != "error" )
         {
-            if( id.is_string() )
-                os << "\"" << id.string_ref() << "\" ";
+            os << "[";
+            if( id.empty() )
+                os << status;
+            else if( status == "error" )
+                os << "\"" << id << "\"";
+            else
+                os << "\"" << id << "\" " << status;
+            os << "]";
         }
-        os << status_j.string_ref() << "]";
         if( auto explanation_j = reply.nested( topics::reply::key::explanation ) )
         {
             os << ' ';
@@ -277,7 +319,10 @@ bool dds_device::check_reply( json const & reply, std::string * p_explanation )
         }
     }
     if( ! p_explanation )
+    {
+        LOG_DEBUG( "error: " << std::setw( 4 ) << reply );
         DDS_THROW( runtime_error, os.str() );
+    }
     *p_explanation = os.str();
     return false;
 }

@@ -1,5 +1,5 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2019 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2019 RealSense, Inc. All Rights Reserved.
 string(REPLACE ${PROJECT_SOURCE_DIR}/ "" _rel_path ${CMAKE_CURRENT_LIST_DIR})
 include(${_rel_path}/core/CMakeLists.txt)
 include(${_rel_path}/ds/CMakeLists.txt)
@@ -102,7 +102,9 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/serialized-utilities.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/frame.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/points.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/labeled-points.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/to-string.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/eth-config-device.cpp"
 
         "${CMAKE_CURRENT_LIST_DIR}/algo.h"
         "${CMAKE_CURRENT_LIST_DIR}/api.h"
@@ -116,6 +118,8 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/platform/hid-data.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/hid-device.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/hid-device-info.h"
+        "${CMAKE_CURRENT_LIST_DIR}/platform/mipi-device.h"
+        "${CMAKE_CURRENT_LIST_DIR}/platform/mipi-device-info.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/playback-device-info.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/platform-utils.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/platform-utils.cpp"
@@ -127,13 +131,13 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/platform/uvc-option.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/platform/uvc-option.h"
         "${CMAKE_CURRENT_LIST_DIR}/context.h"
+        "${CMAKE_CURRENT_LIST_DIR}/depth-mapping-sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/device.h"
         "${CMAKE_CURRENT_LIST_DIR}/device-info.h"
         "${CMAKE_CURRENT_LIST_DIR}/device_hub.h"
         "${CMAKE_CURRENT_LIST_DIR}/environment.h"
         "${CMAKE_CURRENT_LIST_DIR}/firmware-version.h"
         "${CMAKE_CURRENT_LIST_DIR}/float3.h"
-        "${CMAKE_CURRENT_LIST_DIR}/fourcc.h"
         "${CMAKE_CURRENT_LIST_DIR}/log.h"
         "${CMAKE_CURRENT_LIST_DIR}/error-handling.h"
         "${CMAKE_CURRENT_LIST_DIR}/firmware_logger_device.h"
@@ -148,6 +152,7 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/option.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform-camera.h"
         "${CMAKE_CURRENT_LIST_DIR}/pose.h"
+        "${CMAKE_CURRENT_LIST_DIR}/safety-sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/hid-sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/uvc-sensor.h"
@@ -161,6 +166,9 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/types.h"
         "${CMAKE_CURRENT_LIST_DIR}/platform/command-transfer.h"
         "${CMAKE_CURRENT_LIST_DIR}/auto-calibrated-device.h"
+        "${CMAKE_CURRENT_LIST_DIR}/auto-calibrated-proxy.h"
+        "${CMAKE_CURRENT_LIST_DIR}/auto-calibrated-proxy.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/calibration-engine-interface.h"
         "${CMAKE_CURRENT_LIST_DIR}/device-calibration.h"
         "${CMAKE_CURRENT_LIST_DIR}/serializable-interface.h"
         "${CMAKE_CURRENT_LIST_DIR}/max-usable-range-sensor.h"
@@ -169,6 +177,7 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/frame.h"
         "${CMAKE_CURRENT_LIST_DIR}/composite-frame.h"
         "${CMAKE_CURRENT_LIST_DIR}/points.h"
+        "${CMAKE_CURRENT_LIST_DIR}/labeled-points.h"
         "${CMAKE_CURRENT_LIST_DIR}/depth-sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/color-sensor.h"
         "${CMAKE_CURRENT_LIST_DIR}/callback-invocation.h"
@@ -179,6 +188,8 @@ target_sources(${LRS_TARGET}
         "${CMAKE_CURRENT_LIST_DIR}/feature-interface.h"
         "${CMAKE_CURRENT_LIST_DIR}/synthetic-options-watcher.h"
         "${CMAKE_CURRENT_LIST_DIR}/synthetic-options-watcher.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/eth-config-device.h"
+        "${CMAKE_CURRENT_LIST_DIR}/embedded-filter-interface.h"
 )
 
 if(BUILD_WITH_DDS)

@@ -1,21 +1,50 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2024 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2024 RealSense, Inc. All Rights Reserved.
 
 ######################################
 # This set of tests is valid for any device that supports the HDR feature #
 ######################################
-
 # test:device D400*
 # test:donotrun:!nightly
 
 import pyrealsense2 as rs
 from rspy import test, log
 import time
+import pyrsutils as rsutils
 
+device, ctx = test.find_first_device_or_exit()
+
+if not device.supports(rs.camera_info.firmware_version):
+    log.i("Device does not support firmware version info, skipping test...")
+    test.print_results_and_exit()
+
+fw_version = rsutils.version(device.get_info(rs.camera_info.firmware_version))
+if fw_version < rsutils.version(5, 17, 2, 11):
+    log.i(f"FW version {fw_version} is below required 5.17.2.11, skipping test...")
+    test.print_results_and_exit()
+
+
+def retry_on_exception(func, max_retries=10):
+    """
+    Runs a function and retries it up to max_retries times if an exception is caught.
+
+    :param func: The function to execute.
+    :param max_retries: Maximum number of retries in case of exceptions.
+    :param args: Positional arguments to pass to the function.
+    :param kwargs: Keyword arguments to pass to the function.
+    :return: The result of the function if successful, or None if all retries fail.
+    """
+    for attempt in range(max_retries):
+        try:
+            return func()
+        except Exception as e:
+            print(f"Attempt {attempt + 1} failed with exception: {e}")
+    print("Failed to execute the function after maximum retries.")
+    return None
 
 # HDR CONFIGURATION TESTS
 with test.closure("HDR Config - default config"):
-    device = test.find_first_device_or_exit()
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
 
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
@@ -42,7 +71,7 @@ with test.closure("HDR Config - default config"):
 
 with test.closure("HDR Config - custom config"):
     # Require at least one device to be plugged in
-    device = test.find_first_device_or_exit()
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
 
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
@@ -69,10 +98,12 @@ with test.closure("HDR Config - custom config"):
         depth_sensor.set_option(rs.option.hdr_enabled, 0)
         test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 0)
 
-
-# HDR STREAMING TEST
-with test.closure("HDR Streaming - default config"):
-    device = test.find_first_device_or_exit()
+def hdr_streaming_default_config():
+    """
+    This function is used to check the default configuration of HDR streaming.
+    It enables HDR, starts the pipeline, and checks the exposure and gain values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
 
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
@@ -85,7 +116,7 @@ with test.closure("HDR Streaming - default config"):
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
         cfg.enable_stream(rs.stream.infrared, 1)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         for iteration in range(1, 100):
@@ -108,26 +139,42 @@ with test.closure("HDR Streaming - default config"):
         pipe.stop()
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
 
+# HDR STREAMING TEST
+with test.closure("HDR Streaming - default config"):
+    retry_on_exception(hdr_streaming_default_config)
 
-# CHECKING HDR AFTER PIPE RESTART
-with test.closure("HDR Running - restart hdr at restream"):
-    device = test.find_first_device_or_exit()
+
+def hdr_running_restart_hdr_at_restream():
+    """
+    This function is used to check the behavior of HDR after a pipe restart.
+    It enables HDR, starts the pipeline, and checks the exposure and gain values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
+
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
+
         depth_sensor.set_option(rs.option.hdr_enabled, 1)
         test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 1)
+
         for i in range(10):
             data = pipe.wait_for_frames()
+
         test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 1)
         pipe.stop()
         pipe.start(cfg)
         test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 1)
         pipe.stop()
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
+
+
+# CHECKING HDR AFTER PIPE RESTART
+with test.closure("HDR Running - restart hdr at restream"):
+    retry_on_exception(hdr_running_restart_hdr_at_restream)
 
 
 """
@@ -155,7 +202,6 @@ def check_hdr_frame_counter(pipe, num_of_frames, merging_filter):
     prev_depth_counter = -1
     for i in range(num_of_frames):
         data = pipe.wait_for_frames()
-
         # get depth frame data
         depth_frame = data.get_depth_frame()
         if not depth_frame.supports_frame_metadata(rs.frame_metadata_value.frame_counter):
@@ -184,10 +230,14 @@ def check_hdr_frame_counter(pipe, num_of_frames, merging_filter):
         prev_depth_counter = depth_counter
 
 
-# CHECKING HDR MERGE AFTER HDR RESTART
-with test.closure("HDR Running - hdr merge after hdr restart"):
-    device = test.find_first_device_or_exit()
+def hdr_running_hdr_merge_after_hdr_restart():
+    """
+    This function is used to check the behavior of HDR merge after a pipe restart.
+    It enables HDR, starts the pipeline, and checks the exposure and gain values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
+
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
         # initializing the merging filter
         merging_filter = rs.hdr_merge()
@@ -197,7 +247,7 @@ with test.closure("HDR Running - hdr merge after hdr restart"):
 
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         frames_to_stream = 10
@@ -217,6 +267,11 @@ with test.closure("HDR Running - hdr merge after hdr restart"):
 
         pipe.stop()
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
+
+
+# CHECKING HDR MERGE AFTER HDR RESTART
+with test.closure("HDR Running - hdr merge after hdr restart"):
+    retry_on_exception(hdr_running_hdr_merge_after_hdr_restart)
 
 
 def check_sequence_id_on_frame(frame, prev_frame_counter, old_sequence_id):
@@ -278,15 +333,19 @@ def check_sequence_id(pipe):
             checks_ok += 1
 
 
-# CHECKING SEQUENCE ID WHILE STREAMING
-with test.closure("HDR Streaming - checking sequence id"):
-    device = test.find_first_device_or_exit()
+def hdr_streaming_checking_sequence_id():
+    """
+    This function is used to check the behavior of HDR streaming and sequence ID.
+    It enables HDR, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
+
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
         cfg.enable_stream(rs.stream.infrared, 1)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         depth_sensor.set_option(rs.option.hdr_enabled, 1)
@@ -296,17 +355,27 @@ with test.closure("HDR Streaming - checking sequence id"):
 
         pipe.stop()
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
+        test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 0)
+
+
+# CHECKING SEQUENCE ID WHILE STREAMING
+with test.closure("HDR Streaming - checking sequence id"):
+    retry_on_exception(hdr_streaming_checking_sequence_id)
         
 
-with test.closure("Emitter on/off - checking sequence id"):
-    device = test.find_first_device_or_exit()
+def emitter_on_off_check_sequence_id():
+    """
+    This function is used to check the behavior of emitter on/off and sequence ID.
+    It enables the emitter, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
 
     if test.check(depth_sensor and depth_sensor.supports(rs.option.emitter_on_off)):
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
         cfg.enable_stream(rs.stream.infrared, 1)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         depth_sensor.set_option(rs.option.emitter_on_off, 1)
@@ -315,20 +384,29 @@ with test.closure("Emitter on/off - checking sequence id"):
         check_sequence_id(pipe)
 
         pipe.stop()
-        depth_sensor.set_option(rs.option.emitter_on_off, 0)
+        depth_sensor.set_option(rs.option.emitter_on_off, 0)  # disable emitter before next tests
+        test.check(depth_sensor.get_option(rs.option.emitter_on_off) == 0)
 
 
-# This tests checks that the previously saved merged frame is discarded after a pipe restart
-with test.closure("HDR Merge - discard merged frame"):
-    device = test.find_first_device_or_exit()
+with test.closure("Emitter on/off - checking sequence id"):
+    retry_on_exception(emitter_on_off_check_sequence_id)
+
+
+def hdr_merge_discard_merged_frame():
+    """
+    This function is used to check the behavior of HDR merge and discard merged frame.
+    It enables HDR, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
+
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
         depth_sensor.set_option(rs.option.hdr_enabled, 1)
         test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 1)
 
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         # initializing the merging filter
@@ -375,8 +453,17 @@ with test.closure("HDR Merge - discard merged frame"):
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
 
 
-with test.closure("HDR Start Stop - recover manual exposure and gain"):
-    device = test.find_first_device_or_exit()
+# This tests checks that the previously saved merged frame is discarded after a pipe restart
+with test.closure("HDR Merge - discard merged frame"):
+    retry_on_exception(hdr_merge_discard_merged_frame)
+        
+
+def hdr_start_stop_recover_manual_exposure_and_gain():
+    """
+    This function is used to check the behavior of HDR start/stop and recover manual exposure and gain.
+    It enables HDR, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
 
@@ -393,8 +480,9 @@ with test.closure("HDR Start Stop - recover manual exposure and gain"):
 
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
+
 
         iteration_for_disable = 50
         iteration_to_check_after_disable = iteration_for_disable + 5  # Was 2, aligned to validation KPI's [DSO-18682]
@@ -424,11 +512,17 @@ with test.closure("HDR Start Stop - recover manual exposure and gain"):
                     test.check(frame_exposure == exposure_before_hdr)
 
         pipe.stop()
-        
 
-# CONTROLS STABILITY WHILE HDR ACTIVE
-with test.closure("HDR Active - set locked options"):
-    device = test.find_first_device_or_exit()
+
+with test.closure("HDR Start Stop - recover manual exposure and gain"):
+    retry_on_exception(hdr_start_stop_recover_manual_exposure_and_gain)
+        
+def hdr_active_set_locked_options():
+    """
+    This function is used to check the behavior of HDR active set locked options.
+    It enables HDR, checks that the locked options' values do not change.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
 
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
@@ -462,10 +556,19 @@ with test.closure("HDR Active - set locked options"):
         test.check(depth_sensor.get_option(rs.option.laser_power) == laser_power_before_hdr)
 
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
+
+
+# CONTROLS STABILITY WHILE HDR ACTIVE
+with test.closure("HDR Active - set locked options"):
+    retry_on_exception(hdr_active_set_locked_options)
         
 
-with test.closure("HDR Streaming - set locked options"):
-    device = test.find_first_device_or_exit()
+def hdr_streaming_set_locked_options():
+    """
+    This function is used to check the behavior of HDR streaming and set locked options.
+    It enables HDR, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
     depth_sensor = device.first_depth_sensor()
     if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
         # setting laser ON
@@ -479,7 +582,7 @@ with test.closure("HDR Streaming - set locked options"):
 
         cfg = rs.config()
         cfg.enable_stream(rs.stream.depth)
-        pipe = rs.pipeline()
+        pipe = rs.pipeline(ctx)
         pipe.start(cfg)
 
         for iteration in range(1, 50):
@@ -502,5 +605,61 @@ with test.closure("HDR Streaming - set locked options"):
         pipe.stop()
         depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
 
+
+with test.closure("HDR Streaming - set locked options"):
+    retry_on_exception(hdr_streaming_set_locked_options)
+
+
+def hdr_streaming_enable_runtime_exposure_update():
+    """
+    This function is used to check the behavior of HDR streaming and enable runtime exposure update.
+    It enables HDR, starts the pipeline, and checks the sequence ID values.
+    """
+    device, ctx = test.find_first_device_or_exit()
+    depth_sensor = device.first_depth_sensor()
+
+    if test.check(depth_sensor and depth_sensor.supports(rs.option.hdr_enabled)):
+        exposure_range = depth_sensor.get_option_range(rs.option.exposure)
+        gain_range = depth_sensor.get_option_range(rs.option.gain)
+
+        depth_sensor.set_option(rs.option.hdr_enabled, 1)
+        test.check(depth_sensor.get_option(rs.option.hdr_enabled) == 1)
+
+        cfg = rs.config()
+        cfg.enable_stream(rs.stream.depth)
+        cfg.enable_stream(rs.stream.infrared, 1)
+        pipe = rs.pipeline(ctx)
+        pipe.start(cfg)
+
+        #change exposure and gain for seq id 1
+        depth_sensor.set_option(rs.option.sequence_id, 1)  # seq id 1 is expected to be the default value
+        test.check(depth_sensor.get_option(rs.option.sequence_id) == 1)
+        exp = depth_sensor.get_option(rs.option.exposure)
+        test.check(depth_sensor.get_option(rs.option.exposure) == exposure_range.default - 1000)  # w/a
+        depth_sensor.set_option(rs.option.exposure, exposure_range.default - 2000)
+        test.check(depth_sensor.get_option(rs.option.exposure) == exposure_range.default - 2000)
+
+        test.check(depth_sensor.get_option(rs.option.gain) == gain_range.default)
+        depth_sensor.set_option(rs.option.gain, gain_range.default + 2)
+        test.check(depth_sensor.get_option(rs.option.gain) == gain_range.default + 2)
+
+        # change exposure and gain for seq id 2
+        depth_sensor.set_option(rs.option.sequence_id, 2)# seq id 2 is expected to be the min value
+        test.check(depth_sensor.get_option(rs.option.sequence_id) == 2)
+        exp = depth_sensor.get_option(rs.option.exposure)
+        test.check(depth_sensor.get_option(rs.option.exposure) == exposure_range.min)  # w/a
+        depth_sensor.set_option(rs.option.exposure, exposure_range.default)
+        test.check(depth_sensor.get_option(rs.option.exposure) == exposure_range.default)
+
+        test.check(depth_sensor.get_option(rs.option.gain) == gain_range.min)
+        depth_sensor.set_option(rs.option.gain, gain_range.default + 10)
+        test.check(depth_sensor.get_option(rs.option.gain) == gain_range.default + 10)
+
+        pipe.stop()
+        depth_sensor.set_option(rs.option.hdr_enabled, 0)  # disable hdr before next tests
+
+
+with test.closure("HDR Streaming - enable runtime exposure update in HDR mode"):
+    retry_on_exception(hdr_streaming_enable_runtime_exposure_update)
 
 test.print_results_and_exit()

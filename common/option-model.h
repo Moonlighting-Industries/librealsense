@@ -1,5 +1,5 @@
 // License: Apache 2.0. See LICENSE file in root directory.
-// Copyright(c) 2022 Intel Corporation. All Rights Reserved.
+// Copyright(c) 2022 RealSense, Inc. All Rights Reserved.
 
 #pragma once
 #include <librealsense2/rs.hpp>
@@ -24,6 +24,10 @@ namespace rs2
             std::string& error_message, notifications_model& model );
 
         std::vector< const char * > get_combo_labels( int * p_selected = nullptr ) const;
+        std::string value_as_string() const;
+        float value_as_float() const;
+
+        void update_value( const rs2::option_value & updated_value, notifications_model & model );
 
         rs2_option opt;
         option_range range;
@@ -31,6 +35,7 @@ namespace rs2
         float unset_value = 0;
         bool have_unset_value = false;
         rsutils::time::stopwatch last_set_stopwatch;
+        rsutils::time::stopwatch last_slider_hold_stopwatch;
         bool* invalidate_flag = nullptr;
         bool supported = false;
         bool read_only = false;
@@ -41,10 +46,10 @@ namespace rs2
         std::function<bool( option_model&, std::string&, notifications_model& )> custom_draw_method = nullptr;
         bool edit_mode = false;
         std::string edit_value;
-    private:
         bool is_all_integers() const;
         bool is_enum() const;
         bool is_checkbox() const;
+    private:
         bool draw_checkbox( notifications_model& model, std::string& error_message, const char* description );
         bool draw_combobox( notifications_model& model, std::string& error_message, const char* description, bool new_line, bool use_option_name );
         bool draw_slider( notifications_model& model, std::string& error_message, const char* description, bool use_cm_units );

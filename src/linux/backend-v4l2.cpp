@@ -1,5 +1,5 @@
 // License: Apache 2.0. See LICENSE file in root directory.
-// Copyright(c) 2015 Intel Corporation. All Rights Reserved.
+// Copyright(c) 2015-2024 RealSense, Inc. All Rights Reserved.
 
 #include "backend-v4l2.h"
 #include <src/platform/command-transfer.h>
@@ -58,6 +58,8 @@
 
 #include <sys/signalfd.h>
 #include <signal.h>
+#include "rsutils/accelerators/gpu.h"
+
 #pragma GCC diagnostic ignored "-Woverflow"
 
 const size_t MAX_DEV_PARENT_DIR = 10;
@@ -81,9 +83,9 @@ constexpr uint32_t RS_CAMERA_CID_AE_SETPOINT_SET            = (RS_CAMERA_CID_BAS
 constexpr uint32_t RS_CAMERA_CID_ERB                        = (RS_CAMERA_CID_BASE+13);
 constexpr uint32_t RS_CAMERA_CID_EWB                        = (RS_CAMERA_CID_BASE+14);
 constexpr uint32_t RS_CAMERA_CID_HWMC_LEGACY                = (RS_CAMERA_CID_BASE+15);
+constexpr uint32_t RS_CAMERA_CID_SYNC_MODE                  = (RS_CAMERA_CID_BASE+16);
 
 //const uint32_t RS_CAMERA_GENERIC_XU                     = (RS_CAMERA_CID_BASE+15); // RS_CAMERA_CID_HWMC duplicate??
-constexpr uint32_t RS_CAMERA_CID_LASER_POWER_MODE           = (RS_CAMERA_CID_BASE+16); // RS_CAMERA_CID_LASER_POWER duplicate ???
 constexpr uint32_t RS_CAMERA_CID_MANUAL_EXPOSURE            = (RS_CAMERA_CID_BASE+17);
 constexpr uint32_t RS_CAMERA_CID_LASER_POWER_LEVEL          = (RS_CAMERA_CID_BASE+18); // RS_CAMERA_CID_MANUAL_LASER_POWER ??
 constexpr uint32_t RS_CAMERA_CID_EXPOSURE_MODE              = (RS_CAMERA_CID_BASE+19);
@@ -157,30 +159,24 @@ namespace librealsense
 {
     namespace platform
     {
-        std::recursive_mutex named_mutex::_init_mutex;
-        std::map<std::string, std::recursive_mutex> named_mutex::_dev_mutex;
-        std::map<std::string, int> named_mutex::_dev_mutex_cnt;
-
         named_mutex::named_mutex(const std::string& device_path, unsigned timeout)
             : _device_path(device_path),
               _timeout(timeout), // TODO: try to lock with timeout
               _fildes(-1),
-              _object_lock_counter(0)
+              _lock_counter(0)
         {
-            _init_mutex.lock();
-            _dev_mutex[_device_path];   // insert a mutex for _device_path
-            if (_dev_mutex_cnt.find(_device_path) == _dev_mutex_cnt.end())
-            {
-                _dev_mutex_cnt[_device_path] = 0;
-            }
-            _init_mutex.unlock();
+            // File descriptor will be opened lazily when lock() is called
+            // This prevents holding open file descriptors across hardware resets
         }
 
         named_mutex::~named_mutex()
         {
             try
             {
-                unlock();
+                // OFD lock will automatically release if locked only when file description closes (not file descriptor)
+                // If process was forked or cloned and unlock() was not properly called after a lock() then file will
+                // remain locked for the child process
+                close_fd();
             }
             catch(...)
             {
@@ -188,96 +184,129 @@ namespace librealsense
             }
         }
 
+        void named_mutex::ensure_fd_open()
+        {
+            if (_fildes < 0)
+            {
+                _fildes = open(_device_path.c_str(), O_RDWR, 0);
+                if (_fildes < 0)
+                {
+                    throw linux_backend_exception( rsutils::string::from() << "named_mutex: Cannot open '" << _device_path << "'" );
+                }
+            }
+        }
+
+        void named_mutex::close_fd()
+        {
+            // Close file descriptor if it was opened
+            if (_fildes >= 0)
+            {
+                close( _fildes );
+                _fildes = -1;
+            }
+        }
+
         void named_mutex::lock()
         {
-            std::lock_guard<std::mutex> lock(_mutex);
-            acquire();
+            if( _lock_counter.fetch_add( 1 ) == 0 )
+            {
+                try
+                {
+                    // Open file descriptor only when first lock is acquired
+                    ensure_fd_open();
+
+                    // Using OFD locks to synchronize both interprocess and interthread.
+                    // flock() is not good if we have multiple instances of the same device. i.e.
+                    //     auto devs = context.query_devices();
+                    //     auto dev1 = devs[0];
+                    //     auto dev2 = devs[0];
+                    // Closing file descriptor for one instance will unlock file for other instances.
+                    // Note - OFD locks are linux standart not POSIX.
+                    struct flock fl;
+                    memset( &fl, 0, sizeof( fl ) );
+                    fl.l_whence = SEEK_SET;
+                    fl.l_start = 0;
+                    fl.l_len = 0; // Lock the entire file
+                    fl.l_type = F_WRLCK;
+                    auto ret = fcntl( _fildes, F_OFD_SETLKW, &fl );
+                    if( 0 != ret )
+                    {
+                        // Close file descriptor since we failed to acquire lock
+                        close_fd();
+                        
+                        throw linux_backend_exception( rsutils::string::from() << __FUNCTION__ << ": locking failed" );
+                    }
+                }
+                catch(...)
+                {
+                    _lock_counter.fetch_add( -1 );
+                    
+                    // Close file descriptor if it was opened
+                    close_fd();
+                    
+                    throw;
+                }
+            }
         }
 
         void named_mutex::unlock()
         {
-            std::lock_guard<std::mutex> lock(_mutex);
-            release();
+            if( _lock_counter.fetch_add( -1 ) == 1 )
+            {
+                struct flock fl;
+                memset( &fl, 0, sizeof( fl ) );
+                fl.l_whence = SEEK_SET;
+                fl.l_start = 0;
+                fl.l_len = 0;
+                fl.l_type = F_UNLCK;
+                auto ret = fcntl( _fildes, F_OFD_SETLKW, &fl );
+                if( 0 != ret )
+                    throw linux_backend_exception( rsutils::string::from() << __FUNCTION__ << ": unlocking failed" );
+
+                // Close file descriptor when last lock is released
+                close_fd();
+            }
         }
 
         bool named_mutex::try_lock()
         {
-            std::lock_guard<std::mutex> lock(_mutex);
-            if (-1 == _fildes)
+            if( _lock_counter.fetch_add( 1 ) == 0 )
             {
-                _fildes = open(_device_path.c_str(), O_RDWR, 0); //TODO: check
-                if(_fildes < 0)
-                    return false;
-            }
-
-            auto ret = lockf(_fildes, F_TLOCK, 0);
-            if (ret != 0)
-                return false;
-
-            return true;
-        }
-
-        void named_mutex::acquire()
-        {
-            _dev_mutex[_device_path].lock();
-            _dev_mutex_cnt[_device_path] += 1;  //Advance counters even if throws because catch calls release()
-            _object_lock_counter += 1;
-            if (_dev_mutex_cnt[_device_path] == 1)
-            {
-                if (-1 == _fildes)
+                try
                 {
-                    _fildes = open(_device_path.c_str(), O_RDWR, 0); //TODO: check
-                    if(0 > _fildes)
+                    // Open file descriptor only when first lock is acquired
+                    ensure_fd_open();
+
+                    struct flock fl;
+                    memset( &fl, 0, sizeof( fl ) );
+                    fl.l_whence = SEEK_SET;
+                    fl.l_start = 0;
+                    fl.l_len = 0; // Lock the entire file
+                    fl.l_type = F_WRLCK;
+                    auto ret = fcntl( _fildes, F_OFD_SETLK, &fl );
+                    if( 0 != ret )
                     {
-                        release();
-                        throw linux_backend_exception(rsutils::string::from() << __FUNCTION__ << ": Cannot open '" << _device_path);
+                        // fcntl failed - need to clean up
+                        // Close file descriptor since we failed to acquire lock
+                        close_fd();
+                        
+                        // Return false instead of throwing, but still need to decrement counter
+                        _lock_counter.fetch_add( -1 );
+                        return false;
                     }
                 }
-
-                auto ret = lockf(_fildes, F_LOCK, 0);
-                if (0 != ret)
+                catch(...)
                 {
-                    release();
-                    throw linux_backend_exception(rsutils::string::from() <<  __FUNCTION__ << ": Acquire failed");
+                    _lock_counter.fetch_add( -1 );
+                    
+                    // Close file descriptor if it was opened
+                    close_fd();
+                    
+                    return false;
                 }
             }
-        }
 
-        void named_mutex::release()
-        {
-            _object_lock_counter -= 1;
-            if (_object_lock_counter < 0)
-            {
-                _object_lock_counter = 0;
-                return;
-            }
-            _dev_mutex_cnt[_device_path] -= 1;
-            std::string err_msg;
-            if (_dev_mutex_cnt[_device_path] < 0)
-            {
-                _dev_mutex_cnt[_device_path] = 0;
-                throw linux_backend_exception(rsutils::string::from() << "Error: _dev_mutex_cnt[" << _device_path << "] < 0");
-            }
-
-            if ((_dev_mutex_cnt[_device_path] == 0) && (-1 != _fildes))
-            {
-                auto ret = lockf(_fildes, F_ULOCK, 0);
-                if (0 != ret)
-                    err_msg = "lockf(...) failed";
-                else
-                {
-                    ret = close(_fildes);
-                    if (0 != ret)
-                        err_msg = "close(...) failed";
-                    else
-                        _fildes = -1;
-                }
-            }
-            _dev_mutex[_device_path].unlock();
-
-            if (!err_msg.empty())
-                throw linux_backend_exception(err_msg);
-            
+            return true;
         }
 
         static int xioctl(int fh, unsigned long request, void *arg)
@@ -360,7 +389,7 @@ namespace librealsense
             if (_use_memory_map)
             {
                if(munmap(_start, _original_length) < 0)
-                   linux_backend_exception("munmap");
+                   LOG_DEBUG_V4L("munmap failed on buffer Dtor");
             }
             else
             {
@@ -578,73 +607,146 @@ namespace librealsense
             }
         }
 
-        bool get_devname_from_video_path(const std::string& video_path, std::string& dev_name)
+        std::vector<v4l_uvc_device::path_and_identifier> v4l_uvc_device::collect_dev_video_path_and_identifier()
         {
-            std::ifstream uevent_file(video_path + "/uevent");
-            if (!uevent_file)
-            {
-                LOG_ERROR("Cannot access " + video_path + "/uevent");
-                return false;
-            }
-
-            std::string uevent_line, major_string, minor_string;
-            while (std::getline(uevent_file, uevent_line) && (major_string.empty() || minor_string.empty()))
-            {
-                if (uevent_line.find("MAJOR=") != std::string::npos)
-                {
-                    major_string = uevent_line.substr(uevent_line.find_last_of('=') + 1);
-                }
-                else if (uevent_line.find("MINOR=") != std::string::npos)
-                {
-                    minor_string = uevent_line.substr(uevent_line.find_last_of('=') + 1);
-                }
-            }
-            uevent_file.close();
-
-            if (major_string.empty() || minor_string.empty())
-            {
-                LOG_ERROR("No Major or Minor number found for " + video_path);
-                return false;
-            }
-
-            DIR * dir = opendir("/dev");
-            if (!dir)
+            // building vector of /dev/videoX files with path, major, minor
+            std::vector<path_and_identifier> dev_videos;
+            DIR * dev_dir = opendir("/dev");
+            if (!dev_dir)
             {
                 LOG_ERROR("Cannot access /dev");
-                return false;
+                throw linux_backend_exception(rsutils::string::from() << "Cannot access /dev");
             }
-            while (dirent * entry = readdir(dir))
+
+            // searching for match in /dev, in means of major, minor
+            while (dirent * entry = readdir(dev_dir))
             {
                 std::string name = entry->d_name;
-                std::string path = "/dev/" + name;
+                std::string dev_path = "/dev/" + name;
 
                 struct stat st = {};
-                if (stat(path.c_str(), &st) < 0)
+                if (stat(dev_path.c_str(), &st) < 0)
                 {
                     continue;
                 }
+                dev_videos.push_back({dev_path, {major(st.st_rdev), minor(st.st_rdev)}});
+            }
+            closedir(dev_dir);
 
-                if (std::stoi(major_string) == major(st.st_rdev) && std::stoi(minor_string) == minor(st.st_rdev))
+            return dev_videos;
+        }
+
+        bool v4l_uvc_device::get_identifier_from_v4l_video_path(const std::string& v4l_video_path, identifier& key)
+        {
+            // dev file is in paths:
+            // - /sys/class/video4linux/videoX/dev for video files
+            // - /sys/class/d4xx-class/d4xx-dfu-30-XXXa for mipi dfu files
+
+            // dev file contains major_number:minor_number
+            // while major_number is typically 81 for video4linux devices and 506 for d4xx-class devices
+
+            std::ifstream dev_file(v4l_video_path + "/dev");
+            if (!dev_file)
+            {
+                LOG_ERROR("Cannot access " + v4l_video_path + "/dev");
+                return false;
+            }
+
+            std::string dev_line;
+            std::getline(dev_file, dev_line);
+            char sep = '\0';
+            std::istringstream iss(dev_line);
+            if (!(iss >> key.major >> sep >> key.minor) || sep != ':') {
+                LOG_ERROR("Could not read major and minor from " + v4l_video_path + "/dev");
+                return false;
+            }
+            return true;
+        }
+
+        std::vector<std::pair <std::string, std::string>> v4l_uvc_device::generate_v4l_to_dev_video_paths(const std::vector<path_and_identifier>& v4l_videos,
+                                                                                                          const std::vector<path_and_identifier>& dev_videos)
+        {
+            std::vector<std::pair<std::string, std::string>> v4l_to_dev_video_paths;
+
+            // going over video paths like /sys/class/video4linux/videoX
+            // find their mapping in /dev/videoY
+            // above videoX and videoY are often the same, but not always
+            // for example when working with unprivileged containers, the name in /dev may not contain the string "video"
+            // it depends on how the devices have been mapped (bind-mounted) into the container
+            for(auto&& v4l_video : v4l_videos)
+            {
+                // searching for match in /dev, in means of major, minor
+                for (auto&& dev_video : dev_videos)
                 {
-                    dev_name = path;
-                    closedir(dir);
+                    if (v4l_video.key== dev_video.key)
+                    {
+                        v4l_to_dev_video_paths.push_back(std::make_pair(v4l_video.path, dev_video.path));
+                        break;
+                    }
+                }
+            }
+            return v4l_to_dev_video_paths;
+        }
+
+        bool v4l_uvc_device::get_devname_from_mipi_dfu_path(const path_and_identifier& dfu_path, std::string& dev_name)
+        {
+            DIR * dev_dir = opendir("/dev");
+            if (!dev_dir)
+            {
+                LOG_ERROR("Cannot access /dev");
+                throw linux_backend_exception(rsutils::string::from() << "Cannot access /dev");
+            }
+
+            // searching for match in /dev, in means of major, minor
+            while (dirent * entry = readdir(dev_dir))
+            {
+                std::string name = entry->d_name;
+                if (name.compare(0, 8, "d4xx-dfu") != 0)
+                {
+                    continue;
+                }
+                std::string dev_path = "/dev/" + name;
+
+                struct stat st = {};
+                if (stat(dev_path.c_str(), &st) < 0)
+                {
+                    continue;
+                }
+                identifier st_key {major(st.st_rdev), minor(st.st_rdev)};
+                if (dfu_path.key == st_key)
+                {
+                    dev_name = name;
+                    closedir(dev_dir);
                     return true;
                 }
             }
-            closedir(dir);
-
+            closedir(dev_dir);
             return false;
         }
 
-        std::vector<std::string> v4l_uvc_device::get_video_paths()
+        bool v4l_uvc_device::get_devname_from_v4l_video_path(const std::string& v4l_video_path, std::string& dev_name,
+                                                         const std::vector<std::pair <std::string, std::string>>& v4l_to_dev_video_paths)
         {
-            std::vector<std::string> video_paths;
+            for (auto&& v4l_to_dev_pair : v4l_to_dev_video_paths)
+            {
+                if (v4l_to_dev_pair.first == v4l_video_path)
+                {
+                    dev_name = v4l_to_dev_pair.second;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::vector<v4l_uvc_device::path_and_identifier> v4l_uvc_device::collect_v4l_video_path_and_identifier()
+        {
+            std::vector<path_and_identifier> v4l_videos;
             // Enumerate all subdevices present on the system
             DIR * dir = opendir("/sys/class/video4linux");
             if(!dir)
             {
                 LOG_INFO("Cannot access /sys/class/video4linux");
-                return video_paths;
+                return v4l_videos;
             }
             while (dirent * entry = readdir(dir))
             {
@@ -655,35 +757,35 @@ namespace librealsense
                 static const std::regex video_dev_pattern("(\\/video\\d+)$");
 
                 std::string path = "/sys/class/video4linux/" + name;
-                std::string real_path{};
+                std::string v4l_path{};
                 char buff[PATH_MAX] = {0};
                 if (realpath(path.c_str(), buff) != nullptr)
                 {
-                    real_path = std::string(buff);
-                    if (real_path.find("virtual") != std::string::npos)
+                    v4l_path = std::string(buff);
+                    if (v4l_path.find("virtual") != std::string::npos)
                         continue;
-                    if (!std::regex_search(real_path, video_dev_pattern))
+                    if (!std::regex_search(v4l_path, video_dev_pattern))
                     {
-                        //LOG_INFO("Skipping Video4Linux entry " << real_path << " - not a device");
+                        //LOG_INFO("Skipping Video4Linux entry " << v4l_path << " - not a device");
                         continue;
                     }
-                    if (get_devname_from_video_path(real_path, name))
-                    {
-                        video_paths.push_back(real_path);
-                    }
+                    identifier key{0, 0};
+                    if (!get_identifier_from_v4l_video_path(v4l_path, key))
+                        continue;
+
+                    v4l_videos.push_back({v4l_path, key});
                 }
             }
             closedir(dir);
 
-
             // UVC nodes shall be traversed in ascending order for metadata nodes assignment ("dev/video1, Video2..
             // Replace lexicographic with numeric sort to ensure "video2" is listed before "video11"
-            std::sort(video_paths.begin(), video_paths.end(),
-                      [](const std::string& first, const std::string& second)
+            std::sort(v4l_videos.begin(), v4l_videos.end(),
+                      [](const path_and_identifier& first, const path_and_identifier& second)
             {
                 // getting videoXX
-                std::string first_video = first.substr(first.find_last_of('/') + 1);
-                std::string second_video = second.substr(second.find_last_of('/') + 1);
+                std::string first_video = first.path.substr(first.path.find_last_of('/') + 1);
+                std::string second_video = second.path.substr(second.path.find_last_of('/') + 1);
 
                 // getting the index XX from videoXX
                 std::stringstream first_index(first_video.substr(first_video.find_first_of("0123456789")));
@@ -693,7 +795,64 @@ namespace librealsense
                 second_index >> right_id;
                 return left_id < right_id;
             });
-            return video_paths;
+            return v4l_videos;
+        }
+
+        std::vector<std::string> v4l_uvc_device::get_mipi_dfu_paths()
+        {
+            std::vector<std::string> dfu_paths;
+            static const std::regex dfu_dev_pattern("./d4xx-dfu.");
+            // Enumerate all d4xx dfu devices present on the system
+            DIR * dir = opendir("/sys/class/d4xx-class");
+            if(!dir)
+            {
+                LOG_INFO("Cannot access /sys/class/d4xx-class");
+                return dfu_paths;
+            }
+            while (dirent * entry = readdir(dir))
+            {
+                std::string name = entry->d_name;
+                if(name == "." || name == "..") continue;
+                std::string path = "/sys/class/d4xx-class/" + name;
+                std::string real_path{};
+                char buff[PATH_MAX] = {0};
+                if (realpath(path.c_str(), buff) != nullptr)
+                {
+                    real_path = std::string(buff);
+                    if (real_path.find("virtual") == std::string::npos)
+                        continue;
+                    if (!std::regex_search(real_path, dfu_dev_pattern))
+                    {
+                        continue;
+                    }
+                    identifier key{0, 0};
+                    if (!get_identifier_from_v4l_video_path(real_path, key))
+                    {
+                        continue;
+                    }
+
+                    path_and_identifier dfu_path {real_path, key};
+                    std::string devname;
+                    if (get_devname_from_mipi_dfu_path(dfu_path, devname))
+                    {
+                        if (devname.empty())
+                        {
+                            LOG_ERROR("No DEVNAME found for " + real_path);
+                            continue;
+                        }
+                        if ( std::find(dfu_paths.begin(), dfu_paths.end(), devname) == dfu_paths.end() )
+                        {
+                            dfu_paths.push_back(devname);
+                        }
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+            }
+            closedir(dir);
+            return dfu_paths;
         }
 
         bool v4l_uvc_device::is_usb_path_valid(const std::string& usb_video_path, const std::string& dev_name,
@@ -732,25 +891,25 @@ namespace librealsense
             return valid_path;
         }
 
-        uvc_device_info v4l_uvc_device::get_info_from_usb_device_path(const std::string& video_path, const std::string& name)
+        uvc_device_info v4l_uvc_device::get_info_from_usb_device_path(const std::string& video_path, const std::string& dev_name, const std::string& name,
+                                                                      const std::vector<std::pair <std::string, std::string>>& sys_to_dev_video_paths)
         {
-            std::string busnum, devnum, devpath, dev_name;
-            if (!get_devname_from_video_path(video_path, dev_name))
-            {
-                throw linux_backend_exception(rsutils::string::from() << "Unable to find dev_name from video_path: " << video_path);
-            }
+            std::string busnum, devnum, devpath;
 
             if (!is_usb_path_valid(video_path, dev_name, busnum, devnum, devpath))
             {
 #ifndef RS2_USE_CUDA
-               /* On the Jetson TX, the camera module is CSI & I2C and does not report as this code expects
-               Patch suggested by JetsonHacks: https://github.com/jetsonhacks/buildLibrealsense2TX */
-               LOG_INFO("Failed to read busnum/devnum. Device Path: " << ("/sys/class/video4linux/" + name));
+                if (rsutils::rs2_is_gpu_available())
+                {
+                    /* On the Jetson TX, the camera module is CSI & I2C and does not report as this code expects
+                    Patch suggested by JetsonHacks: https://github.com/jetsonhacks/buildLibrealsense2TX */
+                    LOG_INFO("Failed to read busnum/devnum. Device Path: " << ("/sys/class/video4linux/" + name));
+                }
 #endif
                throw linux_backend_exception("Failed to read busnum/devnum of usb device");
             }
 
-            LOG_INFO("Enumerating UVC " << name << " realpath=" << video_path);
+            LOG_INFO("Enumerating UVC " << name << " v4l_path=" << video_path << " dev_name=" << dev_name);
             uint16_t vid{}, pid{}, mi{};
             usb_spec usb_specification(usb_undefined);
 
@@ -788,6 +947,141 @@ namespace librealsense
             return info;
         }
 
+        bool v4l_uvc_device::is_format_supported_on_node(const std::string& dev_name, std::string v4l_4cc_fmt)
+        {
+            int fd = open(dev_name.c_str(), O_RDWR);
+            if (fd < 0)
+                throw linux_backend_exception("Mipi device format could not be grabbed");
+
+            struct v4l2_fmtdesc fmtdesc;
+            memset(&fmtdesc,0,sizeof(fmtdesc));
+            fmtdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+
+            uint32_t format;
+            memcpy(&format, v4l_4cc_fmt.c_str(), sizeof(format));
+
+            while (ioctl(fd,VIDIOC_ENUM_FMT,&fmtdesc) == 0)
+            {
+                if (fmtdesc.pixelformat == format)
+                {
+                    ::close(fd);
+                    return true;
+                }
+
+                fmtdesc.index++;
+            }
+
+            ::close(fd);
+
+            return false;
+        }
+
+        bool v4l_uvc_device::is_device_depth_node(const std::string& dev_name)
+        {
+            bool is_depth = false;
+
+            // first search video node links, for example, video-rs-depth-0
+            std::smatch match;
+            static std::regex video_dev_rs("video-rs-");
+            static std::regex video_dev_depth("video-rs-depth-\\d+$");
+            if(std::regex_search(dev_name, match, video_dev_rs))
+            {
+                if (std::regex_search(dev_name, match, video_dev_depth))
+                    is_depth = true;
+                else
+                    is_depth = false;
+            }
+            // then search video nodes to find the depth node
+            else if (is_format_supported_on_node(dev_name, "Z16 "))
+                is_depth = true;
+            else
+                is_depth = false;
+
+            return is_depth;
+        }
+
+        uint16_t v4l_uvc_device::get_mipi_device_pid(const std::string& dev_name)
+        {
+            // GVD product ID
+            const uint8_t GVD_PID_OFFSET    = 4;
+
+            const uint8_t GVD_PID_D457      = 0x12;
+            const uint8_t GVD_PID_D401_GMSL = 0x13;
+            const uint8_t GVD_PID_D430_GMSL = 0x0F;
+            const uint8_t GVD_PID_D415_GMSL = 0x06;
+
+            // device PID
+            uint16_t device_pid = 0;
+
+            int fd = open(dev_name.c_str(), O_RDWR);
+            if (fd < 0)
+                throw linux_backend_exception("Mipi device PID could not be found");
+
+            uint8_t gvd[276];
+            struct v4l2_ext_control ctrl;
+
+            memset(gvd,0,276);
+
+            ctrl.id = RS_CAMERA_CID_GVD;
+            ctrl.size = sizeof(gvd);
+            ctrl.p_u8 = gvd;
+
+            struct v4l2_ext_controls ext;
+
+            ext.ctrl_class = V4L2_CTRL_CLASS_CAMERA;
+            ext.controls = &ctrl;
+            ext.count = 1;
+
+            int retries = 5;
+            bool opcode_ok = false;
+            while (!opcode_ok && retries--)
+            {
+                if (xioctl(fd, VIDIOC_G_EXT_CTRLS, &ext) == 0)
+                {
+                    auto opcode = gvd[0];
+                    if (opcode != 0x10)
+                    {
+                        LOG_WARNING("Wrong opcode when pulling GVD: gvd[0] returned as: " << opcode);
+                        continue;
+                    }
+                    else {
+                        opcode_ok = true;
+                    }
+
+                    uint8_t product_pid = gvd[4 + GVD_PID_OFFSET];
+
+                    switch(product_pid)
+                    {
+                        case(GVD_PID_D457):
+                            device_pid = D457_PID;
+                            break;
+
+                        case(GVD_PID_D430_GMSL):
+                            device_pid = D430_GMSL_PID;
+                            break;
+
+                        case(GVD_PID_D415_GMSL):
+                            device_pid = D415_GMSL_PID;
+                            break;
+
+                        case(GVD_PID_D401_GMSL):
+                            device_pid = D401_GMSL_PID;
+                            break;
+
+                        default:
+                            LOG_WARNING("Unidentified MIPI device product id: 0x" << std::hex << (int) product_pid << "remaining retries = " << retries);
+                            device_pid = 0x0000;
+                            break;
+                    }
+                }
+                std::this_thread::sleep_for( std::chrono::milliseconds(100));
+            }
+
+            ::close(fd);
+
+            return device_pid;
+        }
+
         void v4l_uvc_device::get_mipi_device_info(const std::string& dev_name,
                                                   std::string& bus_info, std::string& card)
         {
@@ -819,6 +1113,7 @@ namespace librealsense
                 bus_info = reinterpret_cast<const char *>(vcap.bus_info);
                 card = reinterpret_cast<const char *>(vcap.card);
             }
+
             ::close(fd);
         }
 
@@ -832,10 +1127,25 @@ namespace librealsense
 
             get_mipi_device_info(dev_name, bus_info, card);
 
-            // the following 2 lines need to be changed in order to enable multiple mipi devices support
-            // or maybe another field in the info structure - TBD
+            // find device PID from depth video node
+            static uint16_t device_pid = 0;
+            try
+            {
+                if (is_device_depth_node(dev_name))
+                {
+                    device_pid = get_mipi_device_pid(dev_name);
+                }
+            }
+            catch(const std::exception & e)
+            {
+                LOG_WARNING("MIPI device product id detection issue, device will be skipped: " << e.what());
+                device_pid = 0;
+            }
+
             vid = 0x8086;
-            pid = 0xABCD; // D457 dev
+            pid = device_pid;
+
+//          std::cout << "video_path:" << video_path << ", name:" << dev_name << ", pid=" << std::hex << (int) pid << std::endl;
 
             static std::regex video_dev_index("\\d+$");
             std::smatch match;
@@ -853,20 +1163,21 @@ namespace librealsense
             //  D457 exposes (assuming first_video_index = 0):
             // - video0 for Depth and video1 for Depth's md.
             // - video2 for RGB and video3 for RGB's md.
-            // - video4 for IR stream. IR's md is currently not available.
-            // - video5 for IMU (accel or gyro TBD)
+            // - video4 for IR and video5 for IR's md.
+            // - video6 for IMU (accel or gyro TBD)
             // next several lines permit to use D457 even if a usb device has already "taken" the video0,1,2 (for example)
             // further development is needed to permit use of several mipi devices
             static int  first_video_index = ind;
+
             // Use camera_video_nodes as number of /dev/video[%d] for each camera sensor subset
-            const int camera_video_nodes = 6;
+            const int camera_video_nodes = 7;
             int cam_id = ind / camera_video_nodes;
             ind = (ind - first_video_index) % camera_video_nodes; // offset from first mipi video node and assume 6 nodes per mipi camera
             if (ind == 0 || ind == 2 || ind == 4)
                 mi = 0; // video node indicator
-            else if (ind == 1 | ind == 3)
+            else if (ind == 1 || ind == 3 || ind == 5)
                 mi = 3; // metadata node indicator
-            else if (ind == 5)
+            else if (ind == 6)
                 mi = 4; // IMU node indicator
             else
             {
@@ -887,12 +1198,14 @@ namespace librealsense
             // Note - jetson can use only bus_info, as card is different for each sensor and metadata node.
             info.unique_id = bus_info + "-" + std::to_string(cam_id); // use bus_info as per camera unique id for mipi
             // Get DFU node for MIPI camera
-            std::array<std::string, 2> dfu_device_paths = {"/dev/d4xx-dfu504", "/dev/d4xx-dfu-30-0010"};
+            std::vector<std::string> dfu_device_paths = get_mipi_dfu_paths();
+
             for (const auto& dfu_device_path: dfu_device_paths) {
-                int vfd = open(dfu_device_path.c_str(), O_RDONLY | O_NONBLOCK);
+                auto mipi_dfu_chardev = "/dev/" + dfu_device_path;
+                int vfd = open(mipi_dfu_chardev.c_str(), O_RDONLY | O_NONBLOCK);
                 if (vfd >= 0) {
                     // Use legacy DFU device node used in firmware_update_manager
-                    info.dfu_device_path = dfu_device_path;
+                    info.dfu_device_path = mipi_dfu_chardev;
                     ::close(vfd); // file exists, close file and continue to assign it
                     break;
                 }
@@ -909,14 +1222,62 @@ namespace librealsense
             return std::regex_search(video_path, uvc_pattern);
         }
 
-        void v4l_uvc_device::foreach_uvc_device(
-                std::function<void(const uvc_device_info&,
+        void v4l_mipi_device::foreach_mipi_device(
+                std::function<void(const mipi_device_info&,
                                    const std::string&)> action)
         {
-            std::vector<std::string> video_paths = get_video_paths();
-            typedef std::pair<uvc_device_info,std::string> node_info;
-            std::vector<node_info> uvc_nodes,uvc_devices;
+            typedef std::pair<mipi_device_info,std::string> node_info;
+            std::vector<node_info> mipi_devices;
+
+            std::vector<std::string> mipi_dfu_paths = get_mipi_dfu_paths();
+            for(auto it = mipi_dfu_paths.begin(); mipi_dfu_paths.size() && it != mipi_dfu_paths.end(); ++it)
+            {
+                auto mipi_dfu_path = "/dev/" + *it;
+                std::string dfu_ver;
+                for (int retry = 10; retry; retry--) {
+                    std::ifstream fw_path_in_device(mipi_dfu_path);
+                    std::getline(fw_path_in_device, dfu_ver);
+                    if (dfu_ver.size()) {
+                        fw_path_in_device.close();
+                        break;
+                    }
+                    fw_path_in_device.close();
+                }
+                // look for "recovery" string, if no - skip.
+                if (dfu_ver.find("recovery") == std::string::npos)
+                    continue;
+                mipi_device_info info{};
+                info.pid = 0xbbcd;
+                info.vid = 0x8086;
+                info.id = *it;
+                info.device_path = mipi_dfu_path;
+                info.unique_id = *it;
+                info.dfu_device_path = mipi_dfu_path;
+                // The expected string is  "DFU info:  recovery:  209443110028"
+                std::string delimiter = ":";
+                dfu_ver.erase(0, dfu_ver.find(delimiter) + delimiter.length());
+                dfu_ver.erase(0, dfu_ver.find(delimiter) + delimiter.length());
+                // Trim leading whitespace
+                dfu_ver.erase(0, dfu_ver.find_first_not_of(' '));
+                info.serial_number = dfu_ver;
+                mipi_devices.emplace_back(info, *it);
+            }
+            try
+            {
+                // Dispatch registration for enumerated MIPI Recovery devices
+                for (auto&& dev : mipi_devices)
+                    action(dev.first, dev.second);
+            }
+            catch(const std::exception & e)
+            {
+                LOG_ERROR("Registration of MIPI recovery device failed: " << e.what());
+            }
+        }
+
+        std::vector<node_info> v4l_uvc_device::get_mipi_rs_enum_nodes()
+        {
             std::vector<node_info> mipi_rs_enum_nodes;
+
             /* Enumerate mipi nodes by links with usage of rs-enum script */
             std::vector<std::string> video_sensors = {"depth", "color", "ir", "imu"};
             const int MAX_V4L2_DEVICES = 8; // assume maximum 8 mipi devices
@@ -984,56 +1345,14 @@ namespace librealsense
                     mipi_rs_enum_nodes.emplace_back(info, video_md_path);
                 }
             }
+            return mipi_rs_enum_nodes;
+        }
 
-            // Append mipi nodes to uvc nodes list
-            if(mipi_rs_enum_nodes.size())
-            {
-                uvc_nodes.insert(uvc_nodes.end(), mipi_rs_enum_nodes.begin(), mipi_rs_enum_nodes.end());
-            }
-
-            // Collect UVC nodes info to bundle metadata and video
-
-            for(auto&& video_path : video_paths)
-            {
-                // following line grabs video0 from
-                auto name = video_path.substr(video_path.find_last_of('/') + 1);
-
-                try
-                {
-                    uvc_device_info info{};
-                    if (is_usb_device_path(video_path))
-                    {
-                        info = get_info_from_usb_device_path(video_path, name);
-                    }
-                    else if(mipi_rs_enum_nodes.empty()) //video4linux devices that are not USB devices and not previously enumerated by rs links
-                    {
-                        // filter out all posible codecs, work only with compatible driver
-                        static const std::regex rs_mipi_compatible(".vi:|ipu6");
-                        info = get_info_from_mipi_device_path(video_path, name);
-                        if (!regex_search(info.unique_id, rs_mipi_compatible)) {
-                            continue;
-                        }
-                    }
-                    else // continue as we already have mipi nodes enumerated by rs links in uvc_nodes
-                    {
-                        continue;
-                    }
-
-                    std::string dev_name;
-                    if (get_devname_from_video_path(video_path, dev_name))
-                    {
-                        uvc_nodes.emplace_back(info, dev_name);
-                    }
-                }
-                catch(const std::exception & e)
-                {
-                    LOG_INFO("Not a USB video device: " << e.what());
-                }
-            }
-
-            // Matching video and metadata nodes
+        std::vector<node_info> v4l_uvc_device::match_video_with_metadata_nodes(const std::vector<node_info>& uvc_nodes)
+        {
             // Assume uvc_nodes is already sorted according to videoXX (video0, then video1...)
             // Assume for each metadata node with index N there is a origin streaming node with index (N-1)
+            std::vector<node_info> uvc_devices;
             for (auto&& cur_node : uvc_nodes)
             {
                 try
@@ -1074,6 +1393,91 @@ namespace librealsense
                     LOG_ERROR("Failed to map meta-node "  << std::string(cur_node.first) <<", error encountered: " << e.what());
                 }
             }
+            return uvc_devices;
+        }
+
+        bool v4l_uvc_device::get_info_from_v4l_video_path(const std::string& v4l_video_path, const std::string& dev_name, uvc_device_info& info, bool is_mipi_rs_enum_nodes_empty,
+                                                      const std::vector<std::pair <std::string, std::string>>& v4l_to_dev_video_paths)
+        {
+            bool res = false;
+
+            // following line grabs video0 from "/sys/devices/.../video0" paths
+            auto name = v4l_video_path.substr(v4l_video_path.find_last_of('/') + 1);
+
+            if (is_usb_device_path(v4l_video_path))
+            {
+                info = get_info_from_usb_device_path(v4l_video_path, dev_name, name, v4l_to_dev_video_paths);
+                res = true;
+            }
+            else if(is_mipi_rs_enum_nodes_empty) //video4linux devices that are not USB devices and not previously enumerated by rs links
+            {
+                // filter out all possible codecs, work only with compatible driver
+                static const std::regex rs_mipi_compatible(".vi:|ipu6");
+                info = get_info_from_mipi_device_path(v4l_video_path, name);
+                if (regex_search(info.unique_id, rs_mipi_compatible)) {
+                    res = true;
+                }
+            }
+            else // continue as we already have mipi nodes enumerated by rs links in uvc_nodes
+            {
+                // empty
+            }
+            return res;
+        }
+
+        std::vector<node_info> v4l_uvc_device::collect_uvc_nodes(const std::vector<path_and_identifier>& v4l_videos,
+                                                                 const std::vector<node_info>& mipi_rs_enum_nodes,
+                                                                 const std::vector<std::pair <std::string, std::string>>& v4l_to_dev_video_paths)
+        {
+            std::vector<node_info> uvc_nodes;
+            // Append mipi nodes to uvc nodes list
+            if(mipi_rs_enum_nodes.size())
+            {
+                uvc_nodes.insert(uvc_nodes.end(), mipi_rs_enum_nodes.begin(), mipi_rs_enum_nodes.end());
+            }
+
+            for(auto&& v4l_video : v4l_videos)
+            {
+                try
+                {
+                    std::string dev_name;
+                    if (!get_devname_from_v4l_video_path(v4l_video.path, dev_name, v4l_to_dev_video_paths))
+                    {
+                        continue;
+
+                    }
+                    uvc_device_info info;
+                    if (get_info_from_v4l_video_path(v4l_video.path, dev_name, info, mipi_rs_enum_nodes.empty(), v4l_to_dev_video_paths))
+                    {
+                        uvc_nodes.emplace_back(info, dev_name);
+                    }
+                }
+                catch(const std::exception & e)
+                {
+                    LOG_INFO("Not a USB video device: " << e.what());
+                }
+            }
+            return uvc_nodes;
+        }
+
+        void v4l_uvc_device::foreach_uvc_device(
+                std::function<void(const uvc_device_info&,
+                                   const std::string&)> action)
+        {
+            // building vector of /sys/class/video4linux/.../videoX files with path, major, minor
+            std::vector<path_and_identifier> v4l_videos = collect_v4l_video_path_and_identifier();
+            // building vector of /dev/videoX files with path, major, minor
+            std::vector<path_and_identifier> dev_videos = collect_dev_video_path_and_identifier();
+            // generate map of "/sys/class/video4linux/.../videoX" to "/dev/videoY"
+            auto v4l_to_dev_video_paths = generate_v4l_to_dev_video_paths(v4l_videos, dev_videos);
+
+            std::vector<node_info> mipi_rs_enum_nodes = get_mipi_rs_enum_nodes();
+
+            // Collect UVC nodes info to bundle metadata and video
+            std::vector<node_info> uvc_nodes = collect_uvc_nodes(v4l_videos, mipi_rs_enum_nodes, v4l_to_dev_video_paths);
+
+            // Matching video and metadata nodes
+            std::vector<node_info> uvc_devices = match_video_with_metadata_nodes(uvc_nodes);
 
             try
             {
@@ -1139,7 +1543,10 @@ namespace librealsense
         }
 
         v4l_uvc_device::v4l_uvc_device(const uvc_device_info& info, bool use_memory_map)
-            : _name(""), _info(),
+            : _name(info.id), 
+              _device_path(info.device_path),
+              _device_usb_spec(info.conn_spec),
+              _info(info),
               _is_capturing(false),
               _is_alive(true),
               _is_started(false),
@@ -1149,21 +1556,9 @@ namespace librealsense
               _fd(-1),
               _stop_pipe_fd{},
               _buf_dispatch(use_memory_map),
-              _frame_drop_monitor(DEFAULT_KPI_FRAME_DROPS_PERCENTAGE)
+              _frame_drop_monitor(DEFAULT_KPI_FRAME_DROPS_PERCENTAGE),
+              _are_device_capabilities_assigned(false)
         {
-            foreach_uvc_device([&info, this](const uvc_device_info& i, const std::string& name)
-            {
-                if (i == info)
-                {
-                    _name = name;
-                    _info = i;
-                    _device_path = i.device_path;
-                    _device_usb_spec = i.conn_spec;
-                }
-            });
-            if (_name == "")
-                throw linux_backend_exception("device is no longer connected!");
-
             _named_mtx = std::unique_ptr<named_mutex>(new named_mutex(_name, 5000));
         }
 
@@ -1758,6 +2153,8 @@ namespace librealsense
 
         void v4l_uvc_device::set_power_state(power_state state)
         {
+            // calling fd.open leads to state D0 (active)
+            // calling fd.close lead to state D3 (idle)
             if (state == D0 && _state == D3)
             {
                 map_device_descriptor();
@@ -1779,7 +2176,8 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN || errno == EBUSY)
                     return false;
 
-                throw linux_backend_exception("set_xu(...). xioctl(UVCIOC_CTRL_QUERY) failed");
+                throw linux_backend_exception(rsutils::string::from() << "set_xu(...). xioctl(UVCIOC_CTRL_QUERY) failed on control "
+                                              << static_cast< int >( control ));
             }
 
             return true;
@@ -1794,7 +2192,8 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN || errno == EBUSY)
                     return false;
 
-                throw linux_backend_exception("get_xu(...). xioctl(UVCIOC_CTRL_QUERY) failed");
+                throw linux_backend_exception(rsutils::string::from() << "get_xu(...). xioctl(UVCIOC_CTRL_QUERY) failed on control "
+                                              << static_cast< int >( control ));
             }
 
             return true;
@@ -1819,7 +2218,8 @@ namespace librealsense
             xquery.data = (__u8 *)&size;
 
             if(-1 == ioctl(_fd,UVCIOC_CTRL_QUERY,&xquery)){
-                throw linux_backend_exception("xioctl(UVC_GET_LEN) failed");
+                throw linux_backend_exception(rsutils::string::from() << "xioctl(UVCIOC_CTRL_QUERY) failed on control "
+                                              << static_cast< int >( control ));
             }
 
             assert(size<=len);
@@ -1883,7 +2283,9 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN || errno == EBUSY)
                     return false;
 
-                throw linux_backend_exception("xioctl(VIDIOC_G_CTRL) failed");
+                throw linux_backend_exception(rsutils::string::from()
+                                              << "xioctl(VIDIOC_G_CTRL) failed on option " << rs2_option_to_string(opt)
+                                              << ", errno=" << errno );
             }
 
             if (RS2_OPTION_ENABLE_AUTO_EXPOSURE==opt)  { control.value = (V4L2_EXPOSURE_MANUAL==control.value) ? 0 : 1; }
@@ -1922,7 +2324,9 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN || errno == EBUSY)
                     return false;
 
-                throw linux_backend_exception("xioctl(VIDIOC_S_CTRL) failed");
+                throw linux_backend_exception(rsutils::string::from()
+                                              << "xioctl(VIDIOC_S_CTRL) failed on option " << rs2_option_to_string(opt)
+                                              << ", value=" << value << ", errno=" << errno );
             }
 
             if (!pend_for_ctrl_status_event())
@@ -1942,9 +2346,9 @@ namespace librealsense
                 return range;
             }
 
-            struct v4l2_queryctrl query = {};
+            struct v4l2_query_ext_ctrl query = {};
             query.id = get_cid(option);
-            if (xioctl(_fd, VIDIOC_QUERYCTRL, &query) < 0)
+            if (xioctl(_fd, VIDIOC_QUERY_EXT_CTRL, &query) < 0)
             {
                 // Some controls (exposure, auto exposure, auto hue) do not seem to work on V4L2
                 // Instead of throwing an error, return an empty range. This will cause this control to be omitted on our UI sample.
@@ -2024,6 +2428,14 @@ namespace librealsense
                                 auto fps =
                                     static_cast<float>(frame_interval.discrete.denominator) /
                                     static_cast<float>(frame_interval.discrete.numerator);
+
+                                // On D585S, we need to distinguish the occupancy and the label point cloud streams.
+                                // The condition currently support 2 resolutions for LPC
+                                // This needs to be refactored!
+                                if (this->_info.pid == 0X0B6B && frame_size.discrete.width == 2880 && (frame_size.discrete.height == 1040 || frame_size.discrete.height == 260)) // 0x0B6B pid for D585S_PID
+                                {
+                                    fourcc = 0x50414c38; // PAL8 used instead of GREY in order to distinguish between occupancy and point cloud streams
+                                }
 
                                 stream_profile p{};
                                 p.format = fourcc;
@@ -2151,6 +2563,15 @@ namespace librealsense
             _fds.insert(_fds.end(),{_fd,_stop_pipe_fd[0],_stop_pipe_fd[1]});
             _max_fd = *std::max_element(_fds.begin(),_fds.end());
 
+            if (!_are_device_capabilities_assigned)
+            {
+                assign_device_capabilities();
+                _are_device_capabilities_assigned = true;
+            }
+        }
+
+        void v4l_uvc_device::assign_device_capabilities()
+        {
             v4l2_capability cap = {};
             if(xioctl(_fd, VIDIOC_QUERYCAP, &cap) < 0)
             {
@@ -2290,7 +2711,8 @@ namespace librealsense
         v4l_uvc_meta_device::v4l_uvc_meta_device(const uvc_device_info& info, bool use_memory_map):
             v4l_uvc_device(info,use_memory_map),
             _md_fd(0),
-            _md_name(info.metadata_node_id)
+            _md_name(info.metadata_node_id),
+            _are_device_capabilities_assigned(false)
         {
         }
 
@@ -2386,13 +2808,19 @@ namespace librealsense
                 return;  // Does not throw, MIPI device metadata not received through UVC, no metadata here may be valid
             }
 
-            //The minimal video/metadata nodes syncer will be implemented by using two blocking calls:
-            // 1. Obtain video node data.
-            // 2. Obtain metadata
-            //     To revert to multiplexing mode uncomment the next line
             _fds.push_back(_md_fd);
             _max_fd = *std::max_element(_fds.begin(),_fds.end());
 
+            if (!_are_device_capabilities_assigned)
+            {
+                assign_device_capabilities();
+                _are_device_capabilities_assigned = true;
+            }
+
+        }
+
+        void v4l_uvc_meta_device::assign_device_capabilities()
+        {
             v4l2_capability cap = {};
             if(xioctl(_md_fd, VIDIOC_QUERYCAP, &cap) < 0)
             {
@@ -2567,6 +2995,8 @@ namespace librealsense
         const uint8_t RS_ENABLE_AUTO_EXPOSURE            = 0xB;
         const uint8_t RS_LED_PWR                         = 0xE;
         const uint8_t RS_EMITTER_FREQUENCY               = 0x10; // Match to DS5_EMITTER_FREQUENCY
+        const uint8_t RS_DEPTH_AUTO_EXPOSURE_MODE        = 0x11;
+        const uint8_t RS_EXTERNAL_SYNC                   = 0x12;
 
 
         bool v4l_mipi_device::get_pu(rs2_option opt, int32_t& value) const
@@ -2580,7 +3010,9 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN) // TODO: Log?
                     return false;
 
-                throw linux_backend_exception("xioctl(VIDIOC_G_EXT_CTRLS) failed");
+                throw linux_backend_exception(rsutils::string::from()
+                                              << "xioctl(VIDIOC_G_EXT_CTRLS) failed on option " << rs2_option_to_string(opt)
+                                              << ", errno=" << errno );
             }
 
             if (opt == RS2_OPTION_ENABLE_AUTO_EXPOSURE)
@@ -2603,7 +3035,9 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN) // TODO: Log?
                     return false;
 
-                throw linux_backend_exception("xioctl(VIDIOC_S_EXT_CTRLS) failed");
+                throw linux_backend_exception(rsutils::string::from()
+                                              << "xioctl(VIDIOC_S_EXT_CTRLS) failed on option " << rs2_option_to_string(opt)
+                                              << ", value=" << value << ", errno=" << errno );
             }
 
             return true;
@@ -2634,7 +3068,9 @@ namespace librealsense
                 if (errno == EIO || errno == EAGAIN) // TODO: Log?
                     return false;
 
-                throw linux_backend_exception("xioctl(VIDIOC_S_EXT_CTRLS) failed");
+                throw linux_backend_exception(rsutils::string::from()
+                                              << "xioctl(VIDIOC_S_EXT_CTRLS) failed on control "
+                                              << static_cast< int >( control ) << ", errno=" << errno );
             }
             return true;
         }
@@ -2672,7 +3108,7 @@ namespace librealsense
             // sending error on ioctl failure
             if (errno == EIO || errno == EAGAIN) // TODO: Log?
                 return false;
-            throw linux_backend_exception("xioctl(VIDIOC_G_EXT_CTRLS) failed");
+            throw linux_backend_exception(rsutils::string::from() << "xioctl(VIDIOC_G_EXT_CTRLS) failed on control " << static_cast<int>(control) << ", errno=" << errno);
         }
 
         control_range v4l_mipi_device::get_xu_range(const extension_unit& xu, uint8_t control, int len) const
@@ -2701,7 +3137,28 @@ namespace librealsense
 
         control_range v4l_mipi_device::get_pu_range(rs2_option option) const
         {
-            return v4l_uvc_device::get_pu_range(option);
+            // Auto controls range is trimed to {0,1} range
+            if(option >= RS2_OPTION_ENABLE_AUTO_EXPOSURE && option <= RS2_OPTION_ENABLE_AUTO_WHITE_BALANCE)
+            {
+                static const int32_t min = 0, max = 1, step = 1, def = 1;
+                control_range range(min, max, step, def);
+
+                return range;
+            }
+
+            struct v4l2_query_ext_ctrl query = {};
+            query.id = get_cid(option);
+            if (xioctl(_fd, VIDIOC_QUERY_EXT_CTRL, &query) < 0)
+            {
+                // Some controls (exposure, auto exposure, auto hue) do not seem to work on V4L2
+                // Instead of throwing an error, return an empty range. This will cause this control to be omitted on our UI sample.
+                // TODO: Figure out what can be done about these options and make this work
+                query.minimum = query.maximum = 0;
+            }
+
+            control_range range(query.minimum, query.maximum, query.step, query.default_value);
+
+            return range;
         }
 
         uint32_t v4l_mipi_device::get_cid(rs2_option option) const
@@ -2743,6 +3200,7 @@ namespace librealsense
                     case RS_ENABLE_AUTO_EXPOSURE: return V4L2_CID_EXPOSURE_AUTO; //RS_CAMERA_CID_EXPOSURE_MODE;
                     case RS_HARDWARE_PRESET : return RS_CAMERA_CID_PRESET;
                     case RS_EMITTER_FREQUENCY : return RS_CAMERA_CID_EMITTER_FREQUENCY;
+                    case RS_EXTERNAL_SYNC : return RS_CAMERA_CID_SYNC_MODE;
                     // D457 Missing functionality
                     //case RS_ERROR_REPORTING: TBD;
                     //case RS_EXT_TRIGGER: TBD;
@@ -2758,7 +3216,8 @@ namespace librealsense
 
         std::shared_ptr<uvc_device> v4l_backend::create_uvc_device(uvc_device_info info) const
         {
-            bool mipi_device = 0xABCD == info.pid; // D457 development. Not for upstream
+            bool mipi_device = (mipi_devices_pid.count(info.pid) > 0);
+
             auto v4l_uvc_dev =        mipi_device ?         std::make_shared<v4l_mipi_device>(info) :
                               ((!info.has_metadata_node) ?  std::make_shared<v4l_uvc_device>(info) :
                                                             std::make_shared<v4l_uvc_meta_device>(info));
@@ -2769,6 +3228,7 @@ namespace librealsense
         std::vector<uvc_device_info> v4l_backend::query_uvc_devices() const
         {
             std::vector<uvc_device_info> uvc_nodes;
+
             v4l_uvc_device::foreach_uvc_device(
             [&uvc_nodes](const uvc_device_info& i, const std::string&)
             {
@@ -2792,6 +3252,18 @@ namespace librealsense
             return device_infos;
         }
 
+        std::vector<mipi_device_info> v4l_backend::query_mipi_devices() const
+        {
+            std::vector<mipi_device_info> mipi_nodes;
+
+            v4l_mipi_device::foreach_mipi_device(
+            [&mipi_nodes](const mipi_device_info& i, const std::string&)
+            {
+                mipi_nodes.push_back(i);
+            });
+
+            return mipi_nodes;
+        }
         std::shared_ptr<hid_device> v4l_backend::create_hid_device(hid_device_info info) const
         {
             return std::make_shared<v4l_hid_device>(info);

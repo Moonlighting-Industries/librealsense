@@ -1,8 +1,10 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 
 
-#test:device each(D400*) !D457
+#test:device each(D400*)
+#test:device each(D500*)
+#test:type USB
 
 
 import pyrealsense2 as rs
@@ -11,7 +13,7 @@ from rspy import test
 
 test.start("Testing USB type can be detected")
 
-dev = test.find_first_device_or_exit()
+dev, _ = test.find_first_device_or_exit()
 
 supports = dev.supports(rs.camera_info.usb_type_descriptor)
 test.check(supports)

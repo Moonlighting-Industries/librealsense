@@ -1,5 +1,5 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2021 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2021 RealSense, Inc. All Rights Reserved.
 
 """
 This module is for formatting and writing unit-tests in python. The general format is as follows
@@ -139,7 +139,7 @@ def find_first_device_or_exit():
     dev = c.devices[0]
     log.d( 'found', dev )
     log.d( 'in', rs )
-    return dev
+    return dev, c
 
 
 def find_devices_by_product_line_or_exit( product_line ):
@@ -157,6 +157,33 @@ def find_devices_by_product_line_or_exit( product_line ):
     log.d( 'found', devices_list.size(), product_line, 'devices:', [dev for dev in devices_list] )
     log.d( 'in', rs )
     return devices_list
+
+
+def find_n_devices_or_exit( n, product_line = None ):
+    """
+    :param n: The minimum number of devices required
+    :param product_line: Optional product line filter for the devices
+    :return: A list of n devices and the context if at least n devices are found, otherwise the test is skipped.
+        That way multi-device tests can skip gracefully when the required number of devices is not connected.
+        If more than n devices are found, only the first n are returned.
+    """
+    import pyrealsense2 as rs
+    c = rs.context()
+    if product_line:
+        devices_list = c.query_devices(product_line)
+    else:
+        devices_list = c.query_devices()
+    
+    device_count = devices_list.size()
+    if device_count < n:
+        if product_line:
+            log.f( f"Test requires at least {n} device(s) of {product_line} product line, but found {device_count}" )
+        else:
+            log.f( f"Test requires at least {n} device(s), but found {device_count}" )
+    
+    log.d( f'found {device_count} device(s):', [dev for dev in devices_list] )
+    log.d( 'in', rs )
+    return [devices_list[i] for i in range(n)], c
 
 
 def print_stack():
@@ -195,10 +222,11 @@ def _count_check():
 
 def check_passed():
     """
-    Function for when a check fails
-    :return: always False (so you can 'return check_failed()'
+    Function for when a check passes
+    :return: always True (so you can 'return check_passed()'
     """
     _count_check()
+    print_info( error = False )
     reset_info()
     return True
 
@@ -295,6 +323,58 @@ def check_equal( result, expected, on_fail=LOG ):
     return check_passed()
 
 check_equal_lists = check_equal
+
+# Recursive function to compare two JSON objects with epsilon for floats
+def check_equal_jsons(json1, json2, epsilon=1e-6, path="root"):
+    """
+    Compares two JSON-like objects with support for float tolerance and ignoring field order.
+    :param json1: The actual JSON object.
+    :param json2: The expected JSON object.
+    :param epsilon: The tolerance for float comparison.
+    :param path: The current path in the JSON structure for logging mismatches.
+    :return: True if JSONs are equal within tolerance, False otherwise.
+    """
+    def log_difference(path, j1, j2):
+        print(f"Mismatch at {path}:")
+        print(f"        left  : {j1}")
+        print(f"        right : {j2}")
+
+    # Normalize dictionaries by sorting their keys, so order doesn't matter
+    if isinstance(json1, dict) and isinstance(json2, dict):
+        if set(json1.keys()) != set(json2.keys()):
+            log_difference(path, json1, json2)
+            return False
+        # Recursively compare each key-value pair
+        for key in json1:
+            if not check_equal_jsons(json1[key], json2[key], epsilon, path=f"{path}.{key}"):
+                return False
+
+    # Compare lists by their length and then by recursively comparing each item
+    elif isinstance(json1, list) and isinstance(json2, list):
+        if len(json1) != len(json2):
+            log_difference(path, json1, json2)
+            return False
+        # Sort lists of dictionaries by a normalized key structure to ensure order-independence
+        sorted_json1 = sorted(json1, key=lambda x: str(x) if isinstance(x, (dict, list)) else x)
+        sorted_json2 = sorted(json2, key=lambda x: str(x) if isinstance(x, (dict, list)) else x)
+        for i, (item1, item2) in enumerate(zip(sorted_json1, sorted_json2)):
+            if not check_equal_jsons(item1, item2, epsilon, path=f"{path}[{i}]"):
+                return False
+
+    # Compare floats with epsilon tolerance
+    elif isinstance(json1, float) and isinstance(json2, float):
+        if abs(json1 - json2) > epsilon:
+            log_difference(path, json1, json2)
+            return False
+
+    # Direct comparison for other types
+    else:
+        if json1 != json2:
+            log_difference(path, json1, json2)
+            return False
+
+    return True
+
 
 
 def check_between( result, min, max, on_fail=LOG ):
@@ -498,13 +578,13 @@ def reset_info(persistent = False):
         test_info = new_info
 
 
-def print_info():
+def print_info( error = True ):
     global test_info
     if not test_info: # No information is stored
         return
-    #log.out("Printing information")
+    logger = error and log.out or log.d
     for name, information in test_info.items():
-        log.out( f"        {name} : {information.value}" )
+        logger( f"        {name} : {information.value}" )
     reset_info()
 
 
@@ -561,7 +641,6 @@ def finish( on_fail=LOG ):
         log.i("Test passed")
     test_in_progress = None
 
-
 def print_separator():
     """
     For use only in-between test-cases, this will separate them in some visual way so as
@@ -595,8 +674,8 @@ class closure:
 
 def print_results():
     """
-    Used to print the results of the tests in the file. The format has to agree with the expected format in check_log()
-    in run-unit-tests and with the C++ format using Catch
+    Used to print the results of the tests in the file. The format has to agree with the expected format in
+    check_log_for_fails() in run-unit-tests and with the C++ format using Catch
     """
     print_separator()
     global n_assertions, n_tests, n_failed_assertions, n_failed_tests, failed_tests
@@ -710,6 +789,7 @@ class remote:
         self._status = None     # last return-code
         self._on_finish = None  # callback
         self._exception = None
+        self._stdout = None
 
     def __enter__( self ):
         """
@@ -780,7 +860,10 @@ class remote:
                     missing_ready = None
                     if not line:
                         continue
-                print( nested_prefix + line, end='', flush=True )
+                if self._stdout is not None and not line.startswith( '-D-' ):
+                    self._stdout.append( line[:-1] )
+                else:
+                    print( nested_prefix + line, end='', flush=True )
             else:
                 if x > 0 and line[:x] == '___ready\n'[:x]:
                     missing_ready = '___ready\n'[x:]
@@ -853,6 +936,31 @@ class remote:
         self._process.stdin.flush()
         if timeout:
             self.wait_until_ready( timeout=timeout, on_fail=on_fail )
+
+
+    def capture_stdout( self ):
+        """
+        Start collecting stdout from the remote, if not already collecting it.
+        Stdout collected will not be printed to our stdout, and will instead be returned in get_stdout()
+        as a list of lines. Debug lines (-D-...) are filtered out.
+        """
+        if self._stdout is None:
+            self._stdout = []
+
+
+    def get_stdout( self, flush=True, stop=True, timeout=5 ):
+        """
+        Returns the stdout collected since capture_stdout(), as a list of lines.
+        :param stop: if True, will stop collecting stdout
+        :param flush: remote output may have not made it to us yet; if True, wait until we've seen everything
+        """
+        if flush:
+            # Run empty command and wait until ready; will throw
+            self.run( '', timeout=timeout )
+        stdout = self._stdout
+        if stop:
+            self._stdout = None
+        return stdout
 
 
     def wait( self, timeout=10 ):

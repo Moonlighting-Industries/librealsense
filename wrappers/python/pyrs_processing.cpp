@@ -1,8 +1,9 @@
 /* License: Apache 2.0. See LICENSE file in root directory.
-Copyright(c) 2017 Intel Corporation. All Rights Reserved. */
+Copyright(c) 2017 RealSense, Inc. All Rights Reserved. */
 
 #include "pyrealsense2.h"
 #include <librealsense2/hpp/rs_processing.hpp>
+#include <memory>
 
 void init_processing(py::module &m) {
     /** rs_processing.hpp **/
@@ -65,6 +66,7 @@ void init_processing(py::module &m) {
             return new rs2::filter(filter_function, queue_size);
         }), "filter_function"_a, "queue_size"_a = 1)
         .def(BIND_DOWNCAST(filter, decimation_filter))
+        .def( BIND_DOWNCAST( filter, rotation_filter ) )
         .def(BIND_DOWNCAST(filter, disparity_transform))
         .def(BIND_DOWNCAST(filter, hole_filling_filter))
         .def(BIND_DOWNCAST(filter, spatial_filter))
@@ -157,6 +159,9 @@ void init_processing(py::module &m) {
     decimation_filter.def(py::init<>())
         .def(py::init<float>(), "magnitude"_a);
 
+    py::class_< rs2::rotation_filter, rs2::filter > rotation_filter(m, "rotation_filter","Performs rotation of frames." );
+    rotation_filter.def( py::init<>() ).def( py::init< std::vector< rs2_stream > >(), "value"_a );
+
     py::class_<rs2::temporal_filter, rs2::filter> temporal_filter(m, "temporal_filter", "Temporal filter smooths the image by calculating multiple frames "
                                                                   "with alpha and delta settings. Alpha defines the weight of current frame, and delta defines the"
                                                                   "threshold for edge classification and preserving.");
@@ -196,5 +201,18 @@ void init_processing(py::module &m) {
     sequence_id_filter.def(py::init<>())
         .def(py::init<float>(), "sequence_id"_a);
     // rs2::rates_printer
+
+    py::class_<rs2::embedded_filter, rs2::options> embedded_filter(m, "embedded_filter", "Define the embedded filter workflow.");
+    embedded_filter.def( BIND_DOWNCAST( embedded_filter, embedded_decimation_filter ) )
+        .def( BIND_DOWNCAST( embedded_filter, embedded_temporal_filter ) )
+        .def( "__bool__", &rs2::embedded_filter::operator bool )  // Called to implement truth value testing in Python 3
+        .def( "get_type", &rs2::embedded_filter::get_type, "Get the embedded filter type" );
+
+    py::class_<rs2::embedded_decimation_filter, rs2::embedded_filter> embedded_decimation_filter(m, "embedded_decimation_filter",
+        "Define the embedded decimation filter workflow.");
+
+    py::class_<rs2::embedded_temporal_filter, rs2::embedded_filter> embedded_temporal_filter(m, "embedded_temporal_filter",
+        "Define the embedded temporal filter workflow.");
+
     /** end rs_processing.hpp **/
 }

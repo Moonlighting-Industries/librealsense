@@ -1,7 +1,10 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 
 # test:device D400*
+# Y16 is not streamed with metadata over GMSL causing all frames to drop
+# test:type !GMSL
+# test:device each(D555)
 # This test checks streaming y16 profile
 
 import time
@@ -30,7 +33,7 @@ def frame_callback(frame):
 
 timer = Timer(5)
 
-device = test.find_first_device_or_exit()
+device, _ = test.find_first_device_or_exit()
 depth_sensor = device.first_depth_sensor()
 
 test.start('Check that y16 is streaming:')

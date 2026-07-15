@@ -1,5 +1,5 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 
 # test:device D400*
 # This test checks that A Factor of Disparity can be changed
@@ -25,7 +25,7 @@ def test_amp_factor(am_device, input_factor_values: list):
     test.check_float_lists(input_factor_values, output_factor_values)
 
 
-device = test.find_first_device_or_exit()
+device, _ = test.find_first_device_or_exit()
 advance_mode_device = rs.rs400_advanced_mode(device)
 
 with test.closure('Verify set/get of Disparity modulation'):

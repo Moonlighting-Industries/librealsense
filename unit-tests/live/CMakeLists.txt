@@ -1,6 +1,6 @@
 
 # recordings URL is same as in live-test.cmake
-set(PP_Rosbag_Recordings_URL https://librealsense.intel.com/rs-tests/Rosbag_unit_test_records)
+set(PP_Rosbag_Recordings_URL https://librealsense.realsenseai.com/rs-tests/Rosbag_unit_test_records)
 
 # for rec-play/test-non-realtime.py
 dl_file( ${PP_Rosbag_Recordings_URL} recordings recording_deadlock.bag OFF )
@@ -19,3 +19,4 @@ dl_file( ${PP_Rosbag_Recordings_URL} recordings [pointcloud]_all_combinations_de
 
 # for 3D/projection-from-recording.bag
 dl_file( ${PP_Rosbag_Recordings_URL} recordings single_depth_color_640x480.bag OFF )
+

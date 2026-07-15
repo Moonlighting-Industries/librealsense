@@ -1,7 +1,8 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2023 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2023 RealSense, Inc. All Rights Reserved.
 
-#test:device D400*
+# test:device each(D400*)
+# test:device each(D500*)
 
 #The test flow is a result of a fixed bug - viewer crashed when starting stream after finishing record session
 
@@ -56,10 +57,9 @@ def try_streaming(default_profile):
     return frame_queue
 
 
-def play_recording(default_profile):
+def play_recording(file_name, default_profile):
     global depth_sensor
 
-    ctx = rs.context()
     playback = ctx.load_device(file_name)
     depth_sensor = playback.first_depth_sensor()
     frame_queue = try_streaming(default_profile)
@@ -68,9 +68,9 @@ def play_recording(default_profile):
 ################################################################################################
 with test.closure("Record, stream and playback using sensor interface with frame queue"):
     temp_dir = tempfile.mkdtemp()
-    file_name = os.path.join(temp_dir, "recording.bag")
+    file_name = os.path.join(temp_dir, "recording.db3")
 
-    dev = test.find_first_device_or_exit()
+    dev, ctx = test.find_first_device_or_exit()
     depth_sensor = dev.first_depth_sensor()
     default_profile = find_default_profile()
     record(file_name, default_profile)
@@ -78,6 +78,6 @@ with test.closure("Record, stream and playback using sensor interface with frame
     # after we finish recording we close the sensor and then open it again and try streaming
     try_streaming(default_profile)
 
-    play_recording(default_profile)
+    play_recording(file_name, default_profile)
 ################################################################################################
 test.print_results_and_exit()

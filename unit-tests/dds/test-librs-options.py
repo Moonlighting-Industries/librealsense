@@ -1,10 +1,10 @@
 # License: Apache 2.0. See LICENSE file in root directory.
-# Copyright(c) 2024 Intel Corporation. All Rights Reserved.
+# Copyright(c) 2024 RealSense, Inc. All Rights Reserved.
 
 #test:donotrun:!dds
-#test:retries:gha 2
+#test:retries 2
 
-from rspy import log, test
+from rspy import log, test, config_file
 with test.remote.fork( nested_indent=None ) as remote:
     if remote is None:  # we're the fork
         import pyrealdds as dds
@@ -12,12 +12,14 @@ with test.remote.fork( nested_indent=None ) as remote:
 
         with test.closure( 'Start the server participant' ):
             participant = dds.participant()
-            participant.init( 123, 'server' )
+            participant.init( config_file.get_domain_from_config_file_or_default(), 'server' )
 
         with test.closure( 'Create the server' ):
-            device_info = dds.message.device_info()
-            device_info.name = 'Options device'
-            device_info.topic_root = 'librs-options/device'
+            device_info = dds.message.device_info.from_json({
+                "name": "Options device",
+                "topic-root": "librs-options/device",
+                "product-line": "D400"
+            })
             s1p1 = dds.video_stream_profile( 9, dds.video_encoding.rgb, 10, 10 )
             s1profiles = [s1p1]
             s1 = dds.color_stream_server( 's1', 'sensor' )
@@ -26,10 +28,20 @@ with test.remote.fork( nested_indent=None ) as remote:
                 dds.option.from_json( ['Backlight Compensation', 0, 0, 1, 1, 0, 'Backlight custom description'] ),
                 dds.option.from_json( ['Boolean Option', False, False, 'Something'] ),
                 dds.option.from_json( ['Integer Option', 1, None, 'Something', ['optional']] ),
-                dds.option.from_json( ['Enum Option', 'First', ['First','Last','Everything'], 'Last', 'My'] )
+                dds.option.from_json( ['Enum Option', 'First', ['First','Last','Everything'], 'Last', 'My'] ),
+                dds.option.from_json( ['R/O Option', 'Value', 'Read-only string option'] ),
+                dds.option.from_json( ['Visual Preset', 'Default', ['Default','Preset-1','Preset-2'], 'Default', 'Should enable serialization'] )
                 ] )
+            s2 = dds.depth_stream_server( 's2', 'depth' ) # Depth sensor is expected
+            s2.init_profiles( [dds.video_stream_profile( 1, dds.video_encoding.z16, 10, 10 )], 0 )
+            s2.init_options( [] )
             server = dds.device_server( participant, device_info.topic_root )
-            server.init( [s1], [], {} )
+            server.init( [s1, s2], [], {} )
+
+        with test.closure( 'Set up a handler to keep track of the change order' ):
+            def _on_set_option( server, option, value ):
+                print( option.get_name() )
+            server.on_set_option( _on_set_option )
 
         with test.closure( 'Broadcast the device', on_fail=test.ABORT ):
             server.broadcast( device_info )
@@ -40,21 +52,19 @@ with test.remote.fork( nested_indent=None ) as remote:
     ###############################################################################################################
     # The client is LibRS
     #
-    import pyrealsense2 as rs
+    from rspy import librs as rs
     if log.is_debug_on():
         rs.log_to_console( rs.log_severity.debug )
-    from dds import wait_for_devices
 
     with test.closure( 'Initialize librealsense context', on_fail=test.ABORT ):
-        context = rs.context( { 'dds': { 'enabled': True, 'domain': 123, 'participant': 'client' }} )
-        only_sw_devices = int(rs.product_line.sw_only) | int(rs.product_line.any)
+        context = rs.context( { 'dds': { 'enabled': True, 'domain': config_file.get_domain_from_config_file_or_default(), 'participant': 'client' }} )
 
     with test.closure( 'Find the server', on_fail=test.ABORT ):
-        dev = wait_for_devices( context, only_sw_devices, n=1. )
+        dev = rs.wait_for_devices( context, rs.only_sw_devices, n=1. )
         for s in dev.query_sensors():
             break
         options = test.info( "supported options", s.get_supported_options() )
-        test.check_equal( len(options), 5 )  # 'Frames Queue Size' gets added to all sensors!!?!?!
+        test.check_equal( len(options), 8 )  # 'Frames Queue Size' and 'Global Time Enabled' gets added by SDK
 
     with test.closure( 'Play with integer option' ):
         io = next( o for o in options if str(o) == 'Integer Option' )
@@ -95,8 +105,31 @@ with test.remote.fork( nested_indent=None ) as remote:
         s.set_option_value( eo, 'Last' )
         test.check_equal( s.get_option( eo ), 1. )
 
+    with test.closure( 'Play with read-only option' ):
+        ro = next( o for o in options if str(o) == 'R/O Option' )
+        test.check_throws( lambda:
+            s.get_option( ro ),
+            RuntimeError, 'use rs2_get_option_value to get string values' )
+        rv = s.get_option_value( ro )
+        test.check_equal( rv.type, rs.option_type.string )
+        test.check_equal( rv.value, 'Value' )
+        test.check( s.is_option_read_only( rv.id ) )
+        rr = s.get_option_range( rv.id )
+        test.check_equal( rr.min, 0. )
+        test.check_equal( rr.max, 0. )
+        test.check_equal( rr.default, 0. )
+        test.check_equal( rr.step, 0. )
+        test.check_throws( lambda:
+            s.set_option( ro, 2. ),
+            RuntimeError, 'use rs2_set_option_value to set string values' )
+        test.check_throws( lambda:
+            s.set_option_value( ro, 'Blah' ),
+            RuntimeError, 'option is read-only: R/O Option' )
+
+    # Serialization of DDS devices now implemented using advanced_mode interface, tested under live-options-presets UT
+
     with test.closure( 'All done' ):
-        dev = None
-        context = None
+        del dev
+        del context
 
 test.print_results()
