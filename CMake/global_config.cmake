@@ -59,6 +59,10 @@ macro(global_set_flags)
         add_definitions(-DBUILD_WITH_NEON)
     endif()
 
+    if (BUILD_WITH_THREADED_ALIGN)
+        add_definitions(-DBUILD_WITH_THREADED_ALIGN)
+    endif()
+
     if (BUILD_SHARED_LIBS)
         add_definitions(-DBUILD_SHARED_LIBS)
     endif()
