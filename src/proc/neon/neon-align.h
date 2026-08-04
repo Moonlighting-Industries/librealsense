@@ -147,6 +147,7 @@ namespace librealsense
 #if defined(BUILD_WITH_THREADED_ALIGN)
         unsigned int _workers;
         std::vector<std::vector<scatter_entry>> _overflow;
+        std::vector<int32_t> _tile_index;
         std::unique_ptr<thread_pool> _pool;
 #endif
 

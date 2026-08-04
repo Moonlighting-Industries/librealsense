@@ -14,6 +14,14 @@ namespace librealsense
         uint8_t b[N];
     };
 
+#if defined(BUILD_WITH_THREADED_ALIGN)
+    // The threaded path projects and scatters one tile at a time so the index stays in L1: 1024
+    // pixels is 4 KiB. Must be a multiple of 8, the projection's vector width, so that a tile
+    // boundary is always a block boundary. Measured flat between 1024 and 2048 on a Cortex-A53;
+    // 256 and 16384 are both worse.
+    static constexpr int tile_pixels = 1024;
+#endif
+
     static inline bool is_special_resolution(const rs2_intrinsics &depth, const rs2_intrinsics &to)
     {
         if ((depth.width == 640 && depth.height == 240 && to.width == 320 && to.height == 180) ||
@@ -238,6 +246,7 @@ namespace librealsense
         for (auto &overflow : _overflow)
             overflow.reserve(1u << 15);
         _pool = std::make_unique<thread_pool>(_workers);
+        _tile_index.resize(static_cast<size_t>(tile_pixels) * _workers);
 #endif
     }
 
@@ -483,18 +492,27 @@ namespace librealsense
                 const int begin = row0 * depth_width;
                 const int end = row1 * depth_width;
 
-                get_texture_map_neon<dist, OUTPUT_INDEX>(
-                    z_pixels + begin, _depth_scale, static_cast<unsigned int>(end - begin),
-                    _pre_compute_map_x_top_left.data() + begin,
-                    _pre_compute_map_y_top_left.data() + begin,
-                    (uint8_t *)(_pixel_index.data() + begin), to, from_to_other);
-
                 const int band0 = static_cast<int>((static_cast<int64_t>(to.height) * worker) / workers);
                 const int band1 = static_cast<int>((static_cast<int64_t>(to.height) * (worker + 1)) / workers);
 
-                move_depth_to_other_indexed_band(z_pixels, dest, _pixel_index.data(), begin, end,
-                                                 band0 * to.width, band1 * to.width,
-                                                 _overflow[worker]);
+                // Project and scatter a tile at a time, so the index array stays in L1 instead of
+                // being written to memory and read back once per frame.
+                int32_t *tile_index = _tile_index.data() + static_cast<size_t>(worker) * tile_pixels;
+
+                for (int at = begin; at < end; at += tile_pixels)
+                {
+                    const int count = std::min(tile_pixels, end - at);
+
+                    get_texture_map_neon<dist, OUTPUT_INDEX>(
+                        z_pixels + at, _depth_scale, static_cast<unsigned int>(count),
+                        _pre_compute_map_x_top_left.data() + at,
+                        _pre_compute_map_y_top_left.data() + at,
+                        (uint8_t *)tile_index, to, from_to_other);
+
+                    move_depth_to_other_indexed_band(z_pixels + at, dest, tile_index, 0, count,
+                                                     band0 * to.width, band1 * to.width,
+                                                     _overflow[worker]);
+                }
             };
 
             _pool->dispatch(body, workers);
